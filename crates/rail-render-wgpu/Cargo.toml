@@ -1,0 +1,30 @@
+[package]
+name = "rail-render-wgpu"
+description = "Rail render backend #2: wgpu (Vulkan / Metal / OpenGL) for strong PCs. The whole 3D frame on the GPU."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Used by rail-run's `gpu` feature. Compare against the software renderer with:
+#   cargo run --release -p rail-render-wgpu --bin rail-wgpu-check
+
+[[bin]]
+name = "rail-wgpu-check"
+path = "src/main.rs"
+
+[dependencies]
+rail-math = { path = "../rail-math" }
+rail-render = { path = "../rail-render" }
+rail-raster = { path = "../rail-raster" }
+rail-assets = { path = "../rail-assets" }
+# No DX12: the editor's eframe brings wgpu 24, whose DX12 code needs another
+# version of the shared `gpu-allocator`/`windows` crates than wgpu 31's
+# (the workspace can only have one). Windows uses Vulkan, or OpenGL (gles).
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "metal", "gles", "wgsl"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rail-ui = { path = "../rail-ui" }

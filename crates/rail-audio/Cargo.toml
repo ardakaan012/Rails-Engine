@@ -1,0 +1,13 @@
+[package]
+name = "rail-audio"
+description = "Rail audio: WAV decoding, mixer with buses, effects and positioned sound. No dependencies; device output is in its own crate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

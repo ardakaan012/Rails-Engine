@@ -1,0 +1,15 @@
+[package]
+name = "rail-audio-device"
+description = "Rail audio output: plays a rail-audio Mixer through the sound card (cpal: WASAPI on Windows, CoreAudio on macOS, ALSA on Linux)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rail-audio = { path = "../rail-audio" }
+# Pinned so the API used here is exactly the one that was written against.
+cpal = "=0.15.3"
+
+[lints]
+workspace = true

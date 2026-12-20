@@ -1,0 +1,13 @@
+Project(
+    name: "extraction",
+    main_scene: "assets/raid.rscn",
+    window: (1280, 720),
+    palette: [],
+    input: [
+        ("move_left", ["A", "Left"]),
+        ("move_right", ["D", "Right"]),
+        ("move_forward", ["W", "Up"]),
+        ("move_back", ["S", "Down"]),
+        ("jump", ["Space"]),
+    ],
+)

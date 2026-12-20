@@ -1,0 +1,40 @@
+[package]
+name = "rail-editor"
+description = "Rail editor: a Godot-style editor built with eframe/egui. The engine and games run without it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rail-editor"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned so the API used here is exactly the one that was written against.
+eframe = { version = "=0.31.1", features = ["persistence"] }
+rail-editor-model = { path = "../rail-editor-model" }
+rail-scene = { path = "../rail-scene" }
+rail-math = { path = "../rail-math" }
+rail-render = { path = "../rail-render" }
+rail-assets = { path = "../rail-assets" }
+rail-script = { path = "../rail-script" }
+rail-input = { path = "../rail-input" }
+rail-runtime = { path = "../rail-runtime" }
+rail-ui = { path = "../rail-ui" }
+# Sound of the game in the Game tab, and previews.
+rail-audio = { path = "../rail-audio" }
+rail-audio-device = { path = "../rail-audio-device" }
+# The Game tab and the 3D view on the GPU (project setting `renderer`; Editor Settings).
+rail-render-wgpu = { path = "../rail-render-wgpu", optional = true }
+# Decodes JPG (and odd PNGs) at import; the game itself only reads PNG.
+# Draws .ttf/.otf glyphs when a font is imported (egui already uses it).
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[features]
+default = ["gpu"]
+gpu = ["dep:rail-render-wgpu"]
+
+[lints]
+workspace = true

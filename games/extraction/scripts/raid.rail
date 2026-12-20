@@ -1,0 +1,14 @@
+# Raid settings. Put this script on the "Raid" node of a raid scene;
+# change the values in the Inspector. The extraction game reads them
+# when it loads the scene (the script itself does nothing at run time).
+extends Node3D
+
+@export_range(30, 3600, 10) var raid_time: float = 480.0        # seconds until the raid is lost
+@export_range(0, 60, 0.5) var extract_time: float = 5.0          # seconds to hold the extraction zone
+@export_range(1, 200, 1) var mag_size: int = 30
+@export_range(0, 1000, 1) var reserve_ammo: int = 150
+@export_range(1, 1000, 1) var player_hp: float = 100.0
+@export_range(0, 1000, 1) var medkit_heal: float = 50.0
+@export_range(1, 1000, 1) var enemy_hp: float = 100.0
+@export_range(0, 20, 0.1) var enemy_walk_speed: float = 2.2
+@export_range(0, 20, 0.1) var enemy_sprint_speed: float = 4.6

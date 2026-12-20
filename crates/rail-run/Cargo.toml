@@ -1,0 +1,35 @@
+[package]
+name = "rail-run"
+description = "Runs a scene or project in a game window. The editor's Play button starts this program."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rail_run"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rail-run"
+path = "src/main.rs"
+
+[dependencies]
+rail-app = { path = "../rail-app" }
+rail-assets = { path = "../rail-assets" }
+rail-input = { path = "../rail-input" }
+rail-runtime = { path = "../rail-runtime" }
+rail-ui = { path = "../rail-ui" }
+rail-audio-device = { path = "../rail-audio-device", optional = true }
+rail-render-wgpu = { path = "../rail-render-wgpu", optional = true }
+
+[features]
+default = ["window", "audio", "gpu"]
+window = ["rail-runtime/window"]
+# Sound out of the speakers (cpal). Without it the game runs silently.
+audio = ["dep:rail-audio-device"]
+# GPU renderer (wgpu). Without it the game always uses the software renderer.
+gpu = ["dep:rail-render-wgpu"]
+
+[lints]
+workspace = true

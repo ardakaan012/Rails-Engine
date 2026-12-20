@@ -1,0 +1,16 @@
+[package]
+name = "rail-ui"
+description = "Rail UI: software canvas, SDF fonts, in-game UI controls (layout and drawing), immediate-mode widgets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rail-math = { path = "../rail-math" }
+rail-render = { path = "../rail-render" }
+rail-scene = { path = "../rail-scene" }
+
+
+[lints]
+workspace = true
