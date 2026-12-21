@@ -41,7 +41,7 @@ The editor (`rail-editor`) is a desktop program built with egui. If you have use
 - **Project Manager**: create a 2D or 3D project from a template, open recent projects, or import an existing one.
 - **3D and 2D viewports**: orbit, pan and zoom, select with a click or with a box, and move, rotate and scale with gizmos (snapping is available). Selecting a camera shows a live preview of its view.
 - **Inspector**: every property has a tooltip and a reset button. Number fields can be dragged, or you can type values with units and simple math (`2 m`, `90°`, `2*3`). It has a full color picker, lets you edit several nodes at once, and has a Node tab for signals and groups. Script variables marked `@export` show up here too.
-- **Script editor**: syntax colors, auto-indent, completions while you type, errors underlined as you type, find and replace, and help when you hover over engine names.
+- **Script editor**: syntax colors, auto-indent, completions while you type, errors underlined as you type, find and replace, multiple cursors (Alt+Click, Ctrl+Alt+↑/↓), and help when you hover over engine names.
 - **Script debugger**: breakpoints, continue, step over, step into, step out, a call stack and a variables view. It works for the game in the Game tab, in its own window, and even in an exported game (`--debug 127.0.0.1:6007`).
 - **Animation**: a timeline for keyframing any node property, and a graph editor for blend trees and state machines.
 - **Material editor**: a live preview, color pickers, sliders and texture slots.
@@ -57,13 +57,15 @@ The editor (`rail-editor`) is a desktop program built with egui. If you have use
 | **Rendering** | Two renderers draw from the same frame description. The **software renderer** is multithreaded and runs on any CPU. The **GPU renderer** (wgpu: Vulkan, DirectX 12, Metal or OpenGL) does per-pixel lighting, shadows from the sun and from omni and spot lights, a sky, normal maps, projected decals, GGX metals, SSAO, bloom, ACES tone mapping and FXAA. By default the engine picks the GPU when one is available and falls back to software otherwise. Meshes that repeat are drawn with GPU instancing automatically. |
 | **Atmosphere and look** | Height fog with volumetric light shafts on the GPU, color grading (LUT tables, saturation, contrast, shadow/midtone/highlight tints, vignette, film grain), sky reflections on metals, and foliage materials that are double-sided, cast cut-out leaf shadows and sway in the wind. |
 | **Lights** | `DirectionalLight3D`, `OmniLight3D` and `SpotLight3D`. Up to 16 omni and spot lights can light a frame. Their shadows are drawn on the GPU, and also by the software renderer when **Project Settings → Light shadows** is on. For static scenery you can bake lightmaps (`LightmapGI`) on the CPU, with shadows from every light and bounced light. Moving objects then pick up the baked ambient light from light probes. |
-| **3D models** | glTF 2.0 (`.glb` / `.gltf`) and OBJ. glTF brings in materials, textures, skeletons and animations. Drag a model into the viewport and it becomes a `MeshInstance3D`. Import settings fix a model's size and up axis. |
-| **Animation** | An `Animator` node (like Godot's AnimationPlayer) that can animate any property of any node, plus skeletal animation from glTF. You also get an AnimationTree-style blend graph with a state machine, root motion, `BoneAttachment3D`, two-bone IK (`SkeletonIK3D`) and retargeting of animations between skeletons. |
+| **3D models** | glTF 2.0 (`.glb` / `.gltf`) and OBJ + MTL. glTF brings in materials, textures, tangents, skeletons and animations. Drag a model into the viewport and it becomes a `MeshInstance3D`. Import settings fix a model's size and up axis. |
+| **Materials** | PBR materials (`.rmat`): albedo, metal/roughness, occlusion, emission and normal textures, opacity, UV scale, double-sided and wind. The GPU does full GGX lighting with normal maps and sky reflections; the software renderer approximates it. |
+| **3D sprites and text** | `Sprite3D` (images and sprite sheets, optional billboarding) and `Label3D` for text floating in the world. |
+| **Animation** | An `Animator` node (like Godot's AnimationPlayer) that can animate any property of any node, plus skeletal animation from glTF. You also get an AnimationTree-style blend graph with a state machine, root motion, `BoneAttachment3D`, two-bone IK (`SkeletonIK3D`, also previewed in the editor) and retargeting of animations between skeletons, with an optional `.bonemap` file when bone names differ. Scripts can also turn and scale single bones by hand. |
 | **Physics** | 3D and 2D bodies as in Godot: Static, Rigid, Kinematic and Area bodies, with box, sphere, capsule and triangle-mesh shapes. There are layers and masks, friction and bounce, `move_and_slide` with slope and step handling, raycasts, sleeping bodies and a fixed 60 Hz step. The 3D solver is contact-based, with real rotating shapes, and has pin, distance, hinge and slider joints. `Ragdoll3D` turns an animated character into a ragdoll with one call and back again. |
 | **2D** | `Sprite2D` (with sprite sheets), `AnimatedSprite2D`, `Camera2D` (zoom, smoothing, limits), a `TileMap2D` you paint in the editor whose solid cells become collision, and `CPUParticles2D`. |
 | **Particles** | `CPUParticles3D` and `CPUParticles2D`: emission shapes, spread, gravity, damping, size and color curves over a particle's life, one-shot bursts, and control from scripts. |
 | **Navigation** | `NavigationRegion3D` bakes the walkable floor from the level's static geometry. `NavigationAgent3D` follows A* paths, and scripts can ask for a path directly. |
-| **Audio** | WAV and Ogg Vorbis, both decoded by Rail itself with no external decoder libraries. `AudioSource`, `AudioSource2D` and `AudioSource3D` nodes, a bus mixer with low-pass, high-pass and reverb effects, and output through cpal. |
+| **Audio** | WAV and Ogg Vorbis, both decoded by Rail itself with no external decoder libraries. `AudioSource`, `AudioSource2D` and `AudioSource3D` nodes, a bus mixer with low-pass, high-pass and reverb effects, and output through cpal. Per-file import settings (gain, normalize, trim, mono), and `play_at(position)` for one-off sounds in the world such as impacts. |
 | **In-game UI** | Control nodes: Panel, Label, Button, ProgressBar, TextureRect, text fields, sliders, check boxes and item lists, plus Box, Grid, Margin, Center and Scroll containers. Layout uses anchors and offsets on a 1280×720 design screen that scales to any window. Fonts can be imported from TTF or OTF. |
 | **Scripting** | **Rail Script**, a small indentation-based language similar to GDScript, plus Rust plugins for code that needs to be fast. |
 | **Translation** | Put CSV files (`key,en,tr,...`) in a `translations` folder and the game can switch languages at runtime. |
@@ -174,6 +176,7 @@ Some details about the language:
 - **Lifecycle functions**: `ready()`, `update(delta)`, `physics_update(delta)`, `input(event)` and `exit()`.
 - **Nodes and signals**: `$Child`, `get_node("path")`, signals, `connect(...)`, groups, and calling functions in other nodes' scripts.
 - **Timing and motion**: timers for delayed and repeating work, and tweens for animating a property smoothly from code.
+- **Game control**: `spawn_scene(...)` to add scene instances at runtime, `Game.set_paused / set_time_scale / quit`, and `Display.set_fullscreen / set_window_size / set_vsync`. Esc does not close a game unless the project asks for it, so you can use it for a pause menu.
 - **Safety**: scripts run in a sandboxed VM with an instruction budget. An endless loop or a runtime error shows up in the Output panel with the line number. It never freezes or crashes the game.
 
 The full reference is in [docs/RAIL_SCRIPT_V2.md](docs/RAIL_SCRIPT_V2.md). Scripts written in the older Rust-like syntax still load (see [docs/RAIL_SCRIPT.md](docs/RAIL_SCRIPT.md)).
@@ -212,7 +215,7 @@ fn main() {
 }
 ```
 
-Once it is registered, `Spin` appears under **Script → Rust plugin** in the Inspector. Rust games can also register functions and signals for Rail Script to call. See [docs/RUST.md](docs/RUST.md).
+Once it is registered, `Spin` appears under **Script → Rust plugin** in the Inspector. Rust games can also register functions and signals for Rail Script to call. Plugins can read the world-space pose of every bone of a skinned model, and split a body part off as its own falling rigid body (used, for example, for dismemberment). See [docs/RUST.md](docs/RUST.md).
 
 ---
 
@@ -362,11 +365,14 @@ The tests cover the importers, scene save and load round trips, hot reload, both
 ## Known limitations
 
 - **Not everything has been tried by hand.** The newest features are covered by automated tests, but not all of them have been tested by hand on real hardware yet.
-- **Windows and Linux only for now.** There is no web, Android or iOS export and no networking yet, and macOS is untested. The platform layer is a trait, so adding a new platform does not require touching the rest of the engine.
-- **The CPU and GPU renderers do not look exactly the same.** The software renderer lights per vertex or per face, while the GPU lights per pixel, so smooth surfaces look a little different. On the CPU, roughness and metallic are approximated, see-through surfaces are dithered, and normal maps only work on the GPU. Decals are drawn as flat cards on the CPU, the CPU does not cut foliage shadows, and volumetric fog and LUT color grading are GPU-only.
+- **Windows and Linux only for now.** Web and Android export and multiplayer networking are planned but not started, there is no iOS export, and macOS is untested. The platform layer is a trait, so adding a new platform does not require touching the rest of the engine.
+- **The CPU and GPU renderers do not look exactly the same.** The software renderer lights per vertex or per face, while the GPU lights per pixel, so smooth surfaces look a little different. On the CPU, roughness and metallic are approximated, see-through surfaces are dithered, and normal maps are simplified on the CPU. Decals are drawn as flat cards on the CPU, the CPU does not cut foliage shadows, and volumetric fog and LUT color grading are GPU-only.
 - **The editor viewport does not run IK.** `SkeletonIK3D` only takes effect when the game is playing.
 - **Window settings from scripts need a real window.** `Display.*` calls (fullscreen, window size) do nothing in the editor's Game tab.
 - **Lightmaps are for static scenery.** Baking runs on the CPU and only covers meshes that do not move.
+- **MultiMesh copies have no collision.** Scattered grass or rocks are visual only.
+- **Ragdolls can still drift.** A ragdoll lying on the ground sometimes wakes up and slides a few centimeters.
+- **The software renderer's light shadows are limited.** With Light shadows on, only the two nearest omni/spot lights cast moving shadows, and they update every second frame.
 - **Some editor features are missing.** There are no floating or dockable panels and no four-view layout yet.
 
 ---
