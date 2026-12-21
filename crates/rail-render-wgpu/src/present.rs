@@ -93,6 +93,17 @@ fn layer_bytes(out: &mut Vec<u8>, px: &[u32]) {
 }
 
 impl WgpuBackend {
+    /// VSync on or off (the surface is set up again before the next frame).
+    pub(crate) fn set_present_vsync(&mut self, on: bool) {
+        if let Some(d) = self.direct.as_mut() {
+            let mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            if d.config.present_mode != mode {
+                d.config.present_mode = mode;
+                d.reconfigure = true;
+            }
+        }
+    }
+
     pub(crate) fn attach(&mut self, target: wgpu::SurfaceTarget<'static>, vsync: bool) -> Result<(), String> {
         let surface = self.instance.create_surface(target).map_err(|e| format!("window surface: {e}"))?;
         if !self.adapter.is_surface_supported(&surface) {

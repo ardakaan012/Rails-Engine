@@ -92,6 +92,27 @@ impl SdfFont {
         })
     }
 
+    /// The atlas as an image for the 3D renderer (Label3D): white, with the
+    /// distance in alpha, so the 50 % cut is the edge of each letter.
+    pub fn atlas_image(&self) -> rail_render::Image {
+        let px = self.atlas.iter().map(|v| (*v as u32) << 24 | 0x00ff_ffff).collect();
+        rail_render::Image { w: self.atlas_w as u32, h: self.atlas_h as u32, px }
+    }
+
+    /// A letter for Label3D (`rail_scene::collect_cards`).
+    pub fn card_glyph(&self, c: char) -> Option<rail_scene::CardGlyph> {
+        let g = self.glyph(c)?;
+        let (aw, ah) = (self.atlas_w.max(1) as f32, self.atlas_h.max(1) as f32);
+        Some(rail_scene::CardGlyph {
+            uv: [g.ax as f32 / aw, g.ay as f32 / ah, g.aw as f32 / aw, g.ah as f32 / ah],
+            w: g.aw as f32,
+            h: g.ah as f32,
+            left: g.left,
+            top: g.top,
+            advance: g.advance,
+        })
+    }
+
     pub fn builtin() -> &'static SdfFont {
         BUILTIN.get_or_init(|| SdfFont::parse(include_bytes!("../assets/ui_font.rsdf")).expect("built-in font"))
     }

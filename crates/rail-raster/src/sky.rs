@@ -94,17 +94,36 @@ fn byte(v: f32) -> u32 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 
-/// Paint the sky into a band's empty pixels.
-pub fn fill(sky: &SkyDraw, band: &mut Band, w: usize, h: usize, textures: Option<&TextureStore>) {
+/// How far the sky's height fog reaches (meters; as the GPU's).
+pub const FOG_SKY_FAR: f32 = 1500.0;
+
+/// Paint the sky into a band's empty pixels; height fog over it (its
+/// amount looked up by how far up a pixel looks: 65 steps per band).
+pub fn fill(sky: &SkyDraw, band: &mut Band, w: usize, h: usize, textures: Option<&TextureStore>, fog: &rail_render::HeightFog, eye: Vec3) {
     let (fw, fh) = (w as f32, h as f32);
     let stride = band.w;
+    let mut amount = [0.0f32; 65];
+    if fog.is_on() {
+        for (i, a) in amount.iter_mut().enumerate() {
+            let dy = i as f32 / 32.0 - 1.0;
+            let d = Vec3::new((1.0 - dy * dy).max(0.0).sqrt(), dy, 0.0);
+            *a = fog.sky_amount(eye, d, FOG_SKY_FAR);
+        }
+    }
     for y in band.y0..band.y1 {
         let off = (y - band.y0) * stride;
         for x in 0..stride.min(w) {
             if band.depth[off + x] < 1.0 {
                 continue;
             }
-            let c = sky.color(sky.dir(x as f32 + 0.5, y as f32 + 0.5, fw, fh), textures);
+            let d = sky.dir(x as f32 + 0.5, y as f32 + 0.5, fw, fh);
+            let mut c = sky.color(d, textures);
+            if fog.is_on() {
+                let k = ((d.y + 1.0) * 32.0).clamp(0.0, 64.0);
+                let i = (k as usize).min(63);
+                let f = amount[i] + (amount[i + 1] - amount[i]) * (k - i as f32);
+                c = c.lerp(fog.color_toward(d, sky.sun_dir, sky.sun_color), f);
+            }
             band.color[off + x] = (byte(c.x) << 16) | (byte(c.y) << 8) | byte(c.z);
         }
     }

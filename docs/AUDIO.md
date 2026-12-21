@@ -35,6 +35,27 @@ In the scene file:
 Old `AudioSource(sound: 3, volume: 0.5)` nodes load as AudioSource3D
 without a file.
 
+## Import settings
+
+Right-click a .wav or .ogg file in FileSystem → **Import Settings…**:
+
+- **Volume**: louder or quieter in dB (+6: about twice as loud).
+- **Normalize**: its loudest moment at full volume first (quiet
+  recordings), then Volume.
+- **Trim Silence**: cut the silence at the start and end (a shot sound
+  that starts at once).
+- **Mono**: mix the channels into one (half the memory; 3D sounds are
+  placed by the engine anyway).
+- **Max Rate**: convert higher sample rates down (44100, 22050, 11025:
+  less memory, a little less treble).
+
+The file stays as it is; the settings go next to it as `shot.wav.import`
+(`SoundImport(gain_db: -3, trim: true, mono: true)`), the game and the
+editor's previews use them, and a running scene picks a change up. An Ogg
+file with settings is read whole when the scene loads instead of streamed
+(fine for effects; keep music without settings). Exported games carry
+the `.import` files and use the same settings.
+
 ## Scripts
 
 ```
@@ -50,6 +71,10 @@ func _on_shot_done():
 ```
 
 - `play(from = 0)`, `stop()`, `is_playing()`; signal `finished()`.
+- `play_at(position)`: one more copy of the source's sound, started at a
+  world point (Vec3) with the source's volume, pitch and bus. It stays
+  where it started and does not stop what the source (or an earlier copy)
+  plays: bullet hits, footsteps, shell casings. Not stopped by `stop()`.
 - Properties: `volume_db`, `pitch_scale`, `bus`, `playing` (read only).
 - `play_sound("res://sfx/click.wav")`: a one-shot sound on the SFX bus.
 

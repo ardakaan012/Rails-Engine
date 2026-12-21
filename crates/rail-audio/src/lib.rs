@@ -17,12 +17,14 @@
 pub mod effects;
 pub mod mixer;
 pub mod ogg;
+pub mod import;
 pub mod sound;
 pub mod vorbis;
 pub mod wav;
 
 pub use effects::Effect;
 pub use mixer::{BusDef, BusLayout, Mixer, PlayParams, Spatial, VoiceId};
+pub use import::SoundImport;
 pub use sound::{Sound, Stream};
 
 /// Decode a WAV or Ogg Vorbis file (told apart by its first bytes).

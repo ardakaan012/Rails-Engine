@@ -27,6 +27,9 @@ members = [
     "crates/rail-run",
     "samples",
     "games/extraction",
+    "tools/gltool",
+    "tools/sfxgen",
+    "tools/texgen",
 ]
 
 [workspace.package]

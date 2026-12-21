@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod pool;
 pub mod raster;
 pub mod raster2d;
+pub mod light_shadow;
 pub mod shadow;
 pub mod sky;
 pub mod soft;
@@ -22,10 +23,11 @@ pub use mesh::{Mesh, Vertex};
 pub use palette::Palette;
 pub use pool::RasterPool;
 pub use raster2d::draw_sprites;
+pub use light_shadow::{CubeShadow, MAX_LIGHT_SHADOWS};
 pub use shadow::{ShadowMap, ShadowSettings};
 pub use sky::{SkyDraw, SkyKind};
 pub use soft::{replay, SoftBackend};
 pub use pipeline::{
-    hemisphere, sky_ambient_for, ToneCurve, FILMIC_GAIN, SKY_AMBIENT_SCALE, pack_rgb, FrameData, FrameParams, RenderStats, Renderer, RendererConfig, ScreenPoint, ScreenTri,
+    hemisphere, sky_ambient_for, GradeTable, ToneCurve, FILMIC_GAIN, SKY_AMBIENT_SCALE, pack_rgb, FrameData, FrameParams, RenderStats, Renderer, RendererConfig, ScreenPoint, ScreenTri,
     ScreenVert, Shading, ShadowTri, VisibilityMask, NO_TEXTURE, TRI_DIMMED, TRI_DOOR, TRI_FOG, TRI_SHADOW, TRI_TEX, TRI_VIS_PIXEL,
 };

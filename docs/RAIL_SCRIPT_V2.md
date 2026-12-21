@@ -51,7 +51,7 @@ when the script runs.
 ## Lifecycle functions
 
 `ready()` once before the first frame, `update(delta)` every frame,
-`physics_update(delta)` every frame after `update`, `input(event)` for each
+`physics_update(delta)` every frame after `update`, `paused_update(delta)` instead of both while the game is paused, `input(event)` for each
 input action that was pressed or released (`event.action`, `event.pressed`),
 `exit()` when the node leaves the game.
 
@@ -73,6 +73,169 @@ Numbers (`1`, `2.5`, `1e3`), strings (`"..."`, `'...'`), `true`,
 other, `.x .y .z` (`.r .g .b .a`), `.length()`, `.normalized()`,
 `.dot(v)`, `.cross(v)`, `.lerp(v, t)`, `.distance_to(v)`.
 
+## Talking to other scripts
+
+A node value (`$Enemy`, `get_node("../UI")`, a body from `raycast`, a node
+from `get_tree_group`) gives you its script's functions and variables:
+
+```
+# player.rail
+func shoot():
+    var hit = raycast(global_position, global_position + Vec3(0, 0, -50))
+    if hit and hit.node.has_method("take_damage"):
+        var left = hit.node.take_damage(10)     # runs at once, returns a value
+        $"../UI".score += 10                     # another script's variable
+```
+
+```
+# enemy.rail
+var health := 30
+func take_damage(amount: int) -> int:
+    health -= amount
+    if health <= 0:
+        queue_free()
+    return health
+```
+
+- The call runs at once and returns the function's value (`null` if it
+  awaits).
+- Names: a function of the node's script comes before a built-in method of
+  the same name. For variables, the node's built-in properties (`position`,
+  `text`, `value`, `frame`, ...) come before script variables.
+- `node.has_method("f")`, `node.call("f", args...)`, `node.get("v")`,
+  `node.set("v", value)` do the same by name.
+- `self.f()` calls this script's own function.
+- A script can be called back while it is running the call that led
+  there (A calls B, B calls a function or reads a variable of A): it works
+  on A's own variables, so A sees what B changed when the call returns.
+  A function called back this way cannot use `await`.
+- Calls may nest 32 deep.
+- A misspelled name is reported when the line runs, with a suggestion
+  (`'Enemy' (Node3D) has no function 'take_damge' — did you mean 'take_damage'?`).
+
+## Making scenes from scripts
+
+`spawn_scene(path)` adds the scene next to this node, and
+`spawn_scene(path, parent)` under `parent`. The new scene is there at once:
+you get its root node back, can place it and call its script before its
+`ready()` runs (later in the same frame).
+
+```
+func fire():
+    var b = spawn_scene("res://bullet.rscn")
+    b.global_position = $Muzzle.global_position
+    b.setup(Vec3(0, 0, -20))   # a function of bullet.rail
+```
+
+Its collision bodies, animations and particles start at the end of the frame.
+
+## Pausing, slow motion, the window and quitting
+
+| Call | Does |
+|---|---|
+| `Game.set_paused(true / false)`, `Game.is_paused()` | Stop the world: physics, animations, particles and scripts' `update` / `physics_update` (and their `await wait`) stand still. Scripts that have `func paused_update(delta)` get it every frame instead; `input(event)` and UI signals (a Button's `pressed`) keep coming, so a pause menu works. |
+| `Game.set_time_scale(x)`, `Game.get_time_scale()` | Game time runs `x` times as fast (0.5: slow motion, 0: frozen). `delta`, physics, animations and particles follow it; the UI does not. |
+| `Game.get_fps()` | Frames per second (smoothed). |
+| `Game.quit()` | Close the game (in the editor's Game tab: stop playing). |
+| `Display.set_fullscreen(on)`, `Display.is_fullscreen()` | Borderless fullscreen on the current monitor, or a window again. |
+| `Display.set_window_size(w, h)`, `Display.get_window_size()` | The window's size in pixels (not while fullscreen). |
+| `Display.set_vsync(on)`, `Display.is_vsync()` | VSync when the GPU draws straight to the window. |
+
+In the editor's Game tab the `Display.*` calls do nothing (the game runs
+inside the editor); they work in Play in a window and in exported games.
+
+```
+# pause_menu.rail on a Control node (hidden at first)
+func input(event):
+    if event.action == "pause" and event.pressed:
+        Game.set_paused(not Game.is_paused())
+        visible = Game.is_paused()
+func _on_quit_pressed():
+    Game.quit()
+```
+
+## Gamepads
+
+The first connected gamepad (Xbox, PlayStation, Switch Pro and most
+others) works in Play in a window, in exported games and in the editor's
+Game tab. Its buttons are keys for the **Input Map** (Project Settings):
+`PadA`, `PadB`, `PadX`, `PadY`, `PadLB`, `PadRB`, `PadLT`, `PadRT`,
+`PadBack`, `PadStart`, `PadL3`, `PadR3`, `PadUp` / `PadDown` / `PadLeft` /
+`PadRight` (the d-pad), and `PadStickUp` / `PadStickDown` / `PadStickLeft` /
+`PadStickRight` (the left stick pushed past half way). So an action like
+"jump" can be Space *and* PadA. For analog movement read the sticks:
+
+```
+var v = Input.get_joy_vector()          # left stick
+if v.length() == 0:
+    v = Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+```
+
+## Timers, tweens and directions
+
+**Timer** node: counts down **Wait Time** seconds, then says `timeout()`
+(and starts again, unless **One Shot**); **Autostart** starts it when the
+scene starts. Scripts: `start()` / `start(seconds)`, `stop()`,
+`is_stopped()`, `time_left`, `wait_time`, `one_shot`.
+
+```
+func ready():
+    $SpawnTimer.connect("timeout", self, "_spawn")
+func _spawn():
+    spawn_scene("res://coin.rscn")
+```
+
+`tween_property(node, "property", to, seconds, ease = "linear")` slides a
+property (a number, Vec2, Vec3 or Color: `position`, `scale`, `color`,
+`opacity`, `value`, `light_energy`, a script variable, ...) to `to` over
+`seconds`; ease is `"linear"`, `"in"`, `"out"` or `"in_out"`. It returns
+the time, so `await wait(tween_property(...))` waits for it; the node says
+`tween_finished(property)` at the end. A new tween of the same property
+replaces the old one. Tweens follow `Game.set_time_scale` and stop while
+the game is paused.
+
+```
+func open_door():
+    await wait(tween_property($Door, "position", Vec3(0, 3, 0), 0.6, "in_out"))
+    print("open")
+```
+
+Directions and angles:
+
+| | |
+|---|---|
+| `get_forward()`, `get_right()`, `get_up()` | The node's -Z, +X and +Y axes in the world (unit Vec3): where it faces. `position += get_forward() * speed * delta` walks forward. |
+| `global_rotation` | The node's rotation in the world (radians; read only). |
+| `v.rotated(axis, angle)` (Vec3), `v.rotated(angle)` (Vec2) | The vector turned. |
+| `v.direction_to(w)`, `v.length_squared()`, `v.angle()` (Vec2) | |
+| `move_toward(from, to, delta)` | A number or vector moved toward `to` by at most `delta`. |
+| `lerp_angle(from, to, t)` | Between two angles (radians), the short way round. |
+| `smoothstep(a, b, x)`, `wrapf(x, lo, hi)` | Smooth 0..1 between a and b; x wrapped into lo..hi. |
+
+Esc: a game ends when its window is closed or a script calls
+`Game.quit()`. Esc is the game's own (the Input Map action `pause`), for
+a pause menu: `if Input.is_action_just_pressed("pause"): ...`. Project
+Settings > Esc ("Esc ends the game", `esc_quits: true` in project.rail)
+makes Esc end the game at once, as before.
+
+Languages (see TRANSLATION.md):
+
+| | |
+|---|---|
+| `tr("KEY")` | The key's text in the chosen language. |
+| `Game.set_locale("tr")`, `Game.get_locale()`, `Game.get_locales()` | Change / read the language. Labels and Buttons whose text is a key change with it. |
+
+Paths (Path3D and a PathFollow3D under it):
+
+| | |
+|---|---|
+| `$Path/Follow.progress` | Meters along the path. `progress += speed * delta` rides it. |
+| `progress_ratio` | The same from 0 (start) to 1 (end); can be set. |
+| `loop`, `rotate` | Wrap past the end; turn along the path (-Z forward). |
+| `$Path.get_path_length()`, `get_point_count()`, `get_point(i)` | |
+| `$Path.add_point(v)`, `set_point(i, v)`, `clear_points()`, `closed` | Change the path (points in the Path3D's own space). |
+| `$Path.sample_path(meters)` | The spot that far along (Path3D space). |
+
 ## Engine API
 
 Node properties: `position`, `rotation` (radians), `rotation_degrees`,
@@ -93,6 +256,9 @@ lights).
 | `Input.get_mouse_position() -> Vec2` | The cursor in pixels of the game view. |
 | `Input.get_mouse_wheel() -> float` | Wheel notches this frame (+ = away from you). |
 | `Input.set_mouse_mode("captured" / "visible")`, `Input.is_mouse_captured()` | Hide and lock the cursor for mouse look, or give it back. |
+| `Input.get_joy_axis("left_x")` (or `left_y`, `right_x`, `right_y`, `trigger_left`, `trigger_right`; or 0..5) | The first gamepad's stick (-1..1, y down = +) or trigger (0..1); small moves near the middle read 0. |
+| `Input.get_joy_vector()`, `Input.get_joy_vector("right")` | A stick as a Vec2 (at most length 1). |
+| `Input.is_joy_connected()` | A gamepad is plugged in. |
 | `move_and_collide(motion: Vec3) -> bool` | Move with this body's own collision shapes, stopping at static and kinematic bodies on its mask (their real shapes, Mesh shapes' triangles, and the boxes of meshes outside bodies); areas never block, rigid bodies get pushed. True when it hit something. |
 | `move_and_slide(velocity) -> velocity` | Move for this frame and slide along walls and floors; returns the velocity left (Vec2 in 2D). Floors are surfaces up to 45° steep: standing on a slope does not slide, walking keeps its speed up and down it. In 3D, steps up to 0.35 m are climbed. See [PHYSICS.md](PHYSICS.md). |
 | `is_on_floor() -> bool` | The last `move_and_slide` touched a floor (up is +Y in 3D, -Y in 2D). |
@@ -127,7 +293,7 @@ func update(delta):
     vel = move_and_slide(vel)
 ```
 | `raycast(from: Vec3, to: Vec3) -> Dictionary` | `{}`, or `{"node", "position", "normal"}` of the first thing hit: a body (by its real shapes or Mesh shape triangles), an area, or a mesh outside bodies (its box). `normal` is the surface's direction. |
-| `spawn_scene("res://enemy.rscn")` | Add a scene as a child of this node's parent (at the end of the frame). |
+| `spawn_scene("res://enemy.rscn", parent = null) -> Node` | Add a scene next to this node (or under `parent`) and return its root. See [Making scenes from scripts](#making-scenes-from-scripts). |
 | `queue_free()` | Remove this node at the end of the frame. |
 | `change_scene("res://level2.rscn")` | Switch scenes. |
 | `play_sound("res://hit.wav")`, `play_animation("name")` | Requests to the game (shown in Output when the game has no sound or animation player). |
@@ -173,6 +339,11 @@ func update(delta):
 func basis_dir(d):
     return Vec3(d.x * cos(yaw) + d.y * sin(yaw), 0, d.y * cos(yaw) - d.x * sin(yaw))
 ```
+
+A Camera3D has `fov` (degrees), `near`, `far` and `current`; set
+`current = true` or call `make_current()` to see the game through it (the
+other cameras stop being current), e.g. to switch between a first- and a
+third-person view.
 
 In a game window the cursor is hidden and locked while captured. In the
 editor's Game tab it is hidden and kept in the window while the game has

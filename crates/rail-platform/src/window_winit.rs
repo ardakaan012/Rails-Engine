@@ -53,6 +53,22 @@ const KEYMAP: &[(KeyCode, Key)] = &[
     (KeyCode::Digit2, Key::Num2),
     (KeyCode::Digit3, Key::Num3),
     (KeyCode::Digit4, Key::Num4),
+    (KeyCode::KeyB, Key::B),
+    (KeyCode::KeyH, Key::H),
+    (KeyCode::KeyI, Key::I),
+    (KeyCode::KeyJ, Key::J),
+    (KeyCode::KeyK, Key::K),
+    (KeyCode::KeyL, Key::L),
+    (KeyCode::KeyM, Key::M),
+    (KeyCode::KeyO, Key::O),
+    (KeyCode::KeyP, Key::P),
+    (KeyCode::KeyU, Key::U),
+    (KeyCode::Digit5, Key::Num5),
+    (KeyCode::Digit6, Key::Num6),
+    (KeyCode::Digit7, Key::Num7),
+    (KeyCode::Digit8, Key::Num8),
+    (KeyCode::Digit9, Key::Num9),
+    (KeyCode::Digit0, Key::Num0),
     (KeyCode::F1, Key::F1),
     (KeyCode::F2, Key::F2),
     (KeyCode::F3, Key::F3),
@@ -63,6 +79,7 @@ const KEYMAP: &[(KeyCode, Key)] = &[
     (KeyCode::KeyY, Key::Y),
     (KeyCode::KeyZ, Key::Z),
     (KeyCode::KeyN, Key::N),
+    (KeyCode::KeyT, Key::T),
     (KeyCode::Backspace, Key::Backspace),
     (KeyCode::Delete, Key::Delete),
     (KeyCode::Home, Key::Home),
@@ -225,6 +242,7 @@ impl ApplicationHandler for State {
 pub struct DesktopWindow {
     event_loop: EventLoop<()>,
     state: State,
+    pads: crate::Gamepads,
 }
 
 impl DesktopWindow {
@@ -263,6 +281,7 @@ impl DesktopWindow {
                 quit: false,
                 img: (w, h),
             },
+            pads: crate::Gamepads::new(),
         };
         // The window is created in `resumed`, delivered by the first pumps.
         for _ in 0..10 {
@@ -343,6 +362,7 @@ impl Platform for DesktopWindow {
         fresh.mouse_dy = (dy * k) as f32;
         fresh.wheel = st.wheel;
         fresh.quit = false;
+        self.pads.poll(&mut fresh);
         *input = fresh;
         st.input.clear_text();
         true
@@ -384,6 +404,18 @@ impl Platform for DesktopWindow {
 
     fn is_realtime(&self) -> bool {
         true
+    }
+
+    fn apply_window(&mut self, r: crate::WindowRequest) {
+        let Some(w) = self.state.window.as_ref() else { return };
+        match r {
+            crate::WindowRequest::Fullscreen(on) => w.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None))),
+            crate::WindowRequest::Size(x, y) => {
+                if w.fullscreen().is_none() {
+                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(x.max(1), y.max(1)));
+                }
+            }
+        }
     }
 
     fn set_cursor_grab(&mut self, grab: bool) {

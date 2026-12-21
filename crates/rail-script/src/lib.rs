@@ -10,6 +10,7 @@
 //! `data: Script(plugin: "Spinner")` or `data: Script(file: "scripts/door.rail")`.
 #![forbid(unsafe_code)]
 
+pub mod i18n;
 pub mod lang;
 pub mod storage;
 pub mod v2;
@@ -32,6 +33,32 @@ pub struct ScriptCtx<'a> {
     pub log: &'a mut Vec<String>,
     /// Signals with arguments, connections, groups and requests (Rail Script v2).
     pub bus: &'a mut v2::api::Bus,
+    /// The other scripts of the scene, so a script can call another node's
+    /// functions and use its variables (`$Target.take_damage(10)`). None in
+    /// tools and tests.
+    pub world: Option<&'a mut ScriptWorld>,
+    /// Turns scene files into nodes at once, so `spawn_scene()` can return
+    /// the new node (set by the engine). Without it the scene is added at
+    /// the end of the frame and `spawn_scene()` returns null.
+    pub spawner: Option<&'a mut dyn Spawner>,
+}
+
+/// Makes scene files into nodes while a script runs (`spawn_scene`).
+pub trait Spawner {
+    /// Add the scene file `path` under `parent` now. Returns the new nodes
+    /// (the scene's root first) and the parsed scene, whose scripts the
+    /// host attaches.
+    fn spawn(&mut self, tree: &mut SceneTree, path: &str, parent: NodeId) -> Result<(Vec<NodeId>, rail_scene::SceneDoc), String>;
+    /// Read a file of the project (the new scene's scripts).
+    fn read(&mut self, path: &str) -> Result<String, String>;
+}
+
+/// The spawner for a nested call (shorter borrow).
+pub fn reborrow_spawner<'s>(s: &'s mut Option<&mut dyn Spawner>) -> Option<&'s mut dyn Spawner> {
+    match s {
+        Some(x) => Some(&mut **x),
+        None => None,
+    }
 }
 
 /// Behaviour attached to a node.
@@ -44,6 +71,11 @@ pub trait NodeScript {
     }
     /// A signal named `name` was emitted by `from`.
     fn signal(&mut self, _ctx: &mut ScriptCtx, _from: NodeId, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Every frame while the game is paused (`Game.set_paused(true)`), in
+    /// place of `process` and `physics`.
+    fn paused(&mut self, _ctx: &mut ScriptCtx, _dt: f32) -> Result<(), String> {
         Ok(())
     }
     /// Every frame after `process`.
@@ -61,6 +93,32 @@ pub trait NodeScript {
     /// Call a script function by name (signal connections). Returns false if
     /// this script has no such function.
     fn call_method(&mut self, _ctx: &mut ScriptCtx, _method: &str, _args: &[v2::Val]) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Call a script function by name for another script
+    /// (`$Target.take_damage(10)`) and return its result. None: this script
+    /// has no such function.
+    /// A running Rail Script's variables, lent to calls that come back
+    /// into it (None: such calls find it busy).
+    fn share(&self) -> Option<Shared> {
+        None
+    }
+    fn call_func(&mut self, ctx: &mut ScriptCtx, method: &str, args: &[v2::Val]) -> Result<Option<v2::Val>, String> {
+        Ok(self.call_method(ctx, method, args)?.then_some(v2::Val::Null))
+    }
+    /// Does this script have the function `name`? (Rust plugins answer
+    /// through `call_func` instead.)
+    fn has_func(&self, _name: &str) -> bool {
+        false
+    }
+    /// A variable of this script, read by another script (`$Target.health`).
+    /// None: no such variable.
+    fn get_var(&mut self, _ctx: &mut ScriptCtx, _name: &str) -> Result<Option<v2::Val>, String> {
+        Ok(None)
+    }
+    /// Set a variable of this script from another script. False: no such
+    /// variable.
+    fn set_var(&mut self, _ctx: &mut ScriptCtx, _name: &str, _v: &v2::Val) -> Result<bool, String> {
         Ok(false)
     }
     /// A signal with arguments was emitted (resumes `await signal`).
@@ -197,11 +255,15 @@ pub struct V2Node {
     src: Rc<str>,
     /// Variables carried over from before a hot reload.
     carried: Option<v2::Instance>,
+    /// The instance's variables (made before it, so a call back into the
+    /// script during its first call finds them).
+    vars: v2::Vars,
 }
 
 impl V2Node {
     pub fn new(program: Rc<v2::Program>, exports: Vec<(String, rail_assets::Value)>, file: Rc<str>, src: Rc<str>) -> Self {
-        Self { instance: None, program, exports, file, src, carried: None }
+        let vars = std::rc::Rc::new(std::cell::RefCell::new(program.vars.iter().map(|v| v.default.clone()).collect()));
+        Self { instance: None, program, exports, file, src, carried: None, vars }
     }
 
     pub fn program(&self) -> &Rc<v2::Program> {
@@ -212,7 +274,7 @@ impl V2Node {
         let me = ctx.node;
         let mut api = v2::api::SceneApi { ctx };
         if self.instance.is_none() {
-            let mut inst = v2::Instance::new(self.program.clone(), me, &mut api).map_err(|e| e.render(&self.file, &self.src))?;
+            let mut inst = v2::Instance::new_in(self.program.clone(), self.vars.clone(), me, &mut api).map_err(|e| e.render(&self.file, &self.src))?;
             match self.carried.take() {
                 Some(old) => old.carried_into(&mut inst),
                 None => {
@@ -231,6 +293,8 @@ impl V2Node {
     /// their values (exported ones included). `ready()` does not run again.
     pub fn reload(&mut self, program: Rc<v2::Program>, src: Rc<str>) {
         self.carried = self.instance.take();
+        // New variables for the new program (the old ones are carried over).
+        self.vars = std::rc::Rc::new(std::cell::RefCell::new(program.vars.iter().map(|v| v.default.clone()).collect()));
         self.program = program;
         self.src = src;
     }
@@ -238,7 +302,7 @@ impl V2Node {
     /// Current value of a variable (for tools and tests).
     pub fn var(&self, name: &str) -> Option<v2::Val> {
         let inst = self.instance.as_ref()?;
-        inst.program.var(name).map(|i| inst.vars[i].clone())
+        inst.program.var(name).map(|i| inst.vars.borrow()[i].clone())
     }
 }
 
@@ -258,6 +322,12 @@ impl NodeScript for V2Node {
             i.tick(dt as f64, me, api)?;
             i.call("update", &[v2::Val::Float(dt as f64)], me, api).map(|_| ())
         })
+    }
+    fn paused(&mut self, ctx: &mut ScriptCtx, dt: f32) -> Result<(), String> {
+        if self.program.func("paused_update").is_none() {
+            return Ok(());
+        }
+        self.with(ctx, |i, me, api| i.call("paused_update", &[v2::Val::Float(dt as f64)], me, api).map(|_| ()))
     }
     fn physics(&mut self, ctx: &mut ScriptCtx, dt: f32) -> Result<(), String> {
         if self.program.func("physics_update").is_none() {
@@ -284,6 +354,34 @@ impl NodeScript for V2Node {
         }
         self.with(ctx, |i, me, api| i.call(method, args, me, api).map(|_| true))
     }
+    fn call_func(&mut self, ctx: &mut ScriptCtx, method: &str, args: &[v2::Val]) -> Result<Option<v2::Val>, String> {
+        if self.program.func(method).is_none() {
+            return Ok(None);
+        }
+        self.with(ctx, |i, me, api| i.call(method, args, me, api).map(Some))
+    }
+    fn has_func(&self, name: &str) -> bool {
+        self.program.func(name).is_some()
+    }
+    fn get_var(&mut self, ctx: &mut ScriptCtx, name: &str) -> Result<Option<v2::Val>, String> {
+        let Some(k) = self.program.var(name) else { return Ok(None) };
+        self.with(ctx, |i, _, _| Ok(Some(i.vars.borrow()[k].clone())))
+    }
+    fn set_var(&mut self, ctx: &mut ScriptCtx, name: &str, v: &v2::Val) -> Result<bool, String> {
+        let Some(k) = self.program.var(name) else { return Ok(false) };
+        let ty = self.program.vars[k].ty;
+        let v = match (ty, v) {
+            (v2::Ty::Float, v2::Val::Int(x)) => v2::Val::Float(*x as f64),
+            _ => v.clone(),
+        };
+        if !ty.accepts(v.ty()) {
+            return Err(format!("'{name}' is {} but the value is {}", ty.name(), v.ty().name()));
+        }
+        self.with(ctx, |i, _, _| {
+            i.vars.borrow_mut()[k] = v;
+            Ok(true)
+        })
+    }
     fn signal_args(&mut self, ctx: &mut ScriptCtx, from: NodeId, name: &str, args: &[v2::Val]) -> Result<(), String> {
         match &mut self.instance {
             Some(i) if i.waiting() > 0 => {}
@@ -293,6 +391,72 @@ impl NodeScript for V2Node {
     }
     fn as_v2(&mut self) -> Option<&mut V2Node> {
         Some(self)
+    }
+    fn share(&self) -> Option<Shared> {
+        Some(Shared { program: self.program.clone(), vars: self.vars.clone(), file: self.file.clone(), src: self.src.clone() })
+    }
+}
+
+/// What a running Rail Script lends to a call that comes back into it.
+#[derive(Clone)]
+pub struct Shared {
+    program: Rc<v2::Program>,
+    vars: v2::Vars,
+    file: Rc<str>,
+    src: Rc<str>,
+}
+
+/// A script called back while it runs (A calls B, B calls A): its
+/// functions run on the running script's own variables.
+struct Reentered {
+    inst: v2::Instance,
+    file: Rc<str>,
+    src: Rc<str>,
+}
+
+impl Reentered {
+    fn run<T>(&mut self, ctx: &mut ScriptCtx, f: impl FnOnce(&mut v2::Instance, NodeId, &mut v2::api::SceneApi) -> Result<T, v2::ScriptError>) -> Result<T, String> {
+        let me = ctx.node;
+        let mut api = v2::api::SceneApi { ctx };
+        let r = f(&mut self.inst, me, &mut api).map_err(|e| e.render(&self.file, &self.src))?;
+        if self.inst.waiting() > 0 {
+            return Err(format!("{}: a function called back while its script runs cannot use 'await'", self.file));
+        }
+        Ok(r)
+    }
+}
+
+impl NodeScript for Reentered {
+    fn call_method(&mut self, ctx: &mut ScriptCtx, method: &str, args: &[v2::Val]) -> Result<bool, String> {
+        if self.inst.program.func(method).is_none() {
+            return Ok(false);
+        }
+        self.run(ctx, |i, me, api| i.call(method, args, me, api).map(|_| true))
+    }
+    fn call_func(&mut self, ctx: &mut ScriptCtx, method: &str, args: &[v2::Val]) -> Result<Option<v2::Val>, String> {
+        if self.inst.program.func(method).is_none() {
+            return Ok(None);
+        }
+        self.run(ctx, |i, me, api| i.call(method, args, me, api).map(Some))
+    }
+    fn has_func(&self, name: &str) -> bool {
+        self.inst.program.func(name).is_some()
+    }
+    fn get_var(&mut self, _ctx: &mut ScriptCtx, name: &str) -> Result<Option<v2::Val>, String> {
+        Ok(self.inst.program.var(name).map(|k| self.inst.vars.borrow()[k].clone()))
+    }
+    fn set_var(&mut self, _ctx: &mut ScriptCtx, name: &str, v: &v2::Val) -> Result<bool, String> {
+        let Some(k) = self.inst.program.var(name) else { return Ok(false) };
+        let ty = self.inst.program.vars[k].ty;
+        let v = match (ty, v) {
+            (v2::Ty::Float, v2::Val::Int(x)) => v2::Val::Float(*x as f64),
+            _ => v.clone(),
+        };
+        if !ty.accepts(v.ty()) {
+            return Err(format!("'{name}' is {} but the value is {}", ty.name(), v.ty().name()));
+        }
+        self.inst.vars.borrow_mut()[k] = v;
+        Ok(true)
     }
 }
 
@@ -305,40 +469,87 @@ enum Compiled {
 
 type Factory = Box<dyn Fn() -> Box<dyn NodeScript>>;
 
-/// Owns the scripts of a scene and drives their callbacks.
-pub struct ScriptHost {
+/// A script on a node. `script` is None while it runs (a call that leads
+/// back to it finds it busy).
+pub struct Slot {
+    pub node: NodeId,
+    script: Option<Box<dyn NodeScript>>,
+    ready: bool,
+    /// While the script runs: its variables, for calls that come back.
+    shared: Option<Shared>,
+}
+
+impl Slot {
+    /// Take the script out to run it (lending its variables meanwhile).
+    fn take(&mut self) -> Option<Box<dyn NodeScript>> {
+        let s = self.script.take()?;
+        self.shared = s.share();
+        Some(s)
+    }
+
+    fn put(&mut self, s: Box<dyn NodeScript>) {
+        self.script = Some(s);
+        self.shared = None;
+    }
+}
+
+/// Calls from one script into another may nest this deep.
+pub const MAX_SCRIPT_CALL_DEPTH: u32 = 32;
+
+/// The scripts of a scene, with the compiled programs and the Rust plugin
+/// factories. Scripts reach it through `ScriptCtx::world` to call each
+/// other.
+#[derive(Default)]
+pub struct ScriptWorld {
     factories: Vec<(String, Factory)>,
     programs: Vec<(String, Compiled)>,
-    /// Rail Script v2: signals with arguments, connections, groups, requests.
-    pub bus: v2::api::Bus,
-    scripts: Vec<(NodeId, Box<dyn NodeScript>, bool)>,
-    emitted: Vec<(NodeId, Rc<str>)>,
-    pub log: Vec<String>,
-    pub errors: Vec<String>,
-    pub time: f64,
+    slots: Vec<Slot>,
+    /// How deep script-to-script calls are nested right now.
+    pub depth: u32,
 }
 
-impl Default for ScriptHost {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What `ScriptWorld::with_script` found.
+pub enum ScriptAt<T> {
+    /// The node has no script.
+    None,
+    /// The node's script is running (it is somewhere up this call chain).
+    Busy,
+    Ran(T),
 }
 
-impl ScriptHost {
-    pub fn new() -> Self {
-        Self { factories: Vec::new(), programs: Vec::new(), bus: v2::api::Bus::default(), scripts: Vec::new(), emitted: Vec::with_capacity(64), log: Vec::new(), errors: Vec::new(), time: 0.0 }
+impl ScriptWorld {
+    /// The slot of the script on `node`.
+    pub fn slot_of(&self, node: NodeId) -> Option<usize> {
+        self.slots.iter().position(|s| s.node == node)
     }
 
-    /// Register a Rust plugin under a name usable from scene files.
-    pub fn register(&mut self, name: &str, f: impl Fn() -> Box<dyn NodeScript> + 'static) {
-        self.factories.push((name.to_string(), Box::new(f)));
+    /// Does the script on `node` have the function `name` (a running Rail
+    /// Script answers from its program; false without a script)?
+    pub fn has_func(&self, node: NodeId, name: &str) -> bool {
+        let Some(slot) = self.slot_of(node).map(|i| &self.slots[i]) else { return false };
+        match (&slot.script, &slot.shared) {
+            (Some(s), _) => s.has_func(name),
+            (None, Some(sh)) => sh.program.func(name).is_some(),
+            (None, None) => false,
+        }
     }
 
-    /// Compile (or reuse) a program of the older brace syntax, keyed by `key`.
-    pub fn program(&mut self, key: &str, src: &str) -> Result<Rc<Program>, String> {
-        let p = Rc::new(compile(src, SCENE_NATIVES).map_err(|e| format!("{key}: {e}"))?);
-        self.store(key, Compiled::V1(p.clone()));
-        Ok(p)
+    /// Names of the functions of the Rail Script on `node` (for messages).
+    pub fn func_names(&mut self, node: NodeId) -> Vec<String> {
+        let Some(i) = self.slot_of(node) else { return Vec::new() };
+        match self.slots[i].script.as_mut().and_then(|s| s.as_v2()) {
+            Some(v) => v.program().funcs.iter().filter(|f| !f.name.starts_with('<')).map(|f| f.name.clone()).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Names of the variables of the Rail Script on `node` (for messages).
+    pub fn var_names(&mut self, node: NodeId) -> Vec<String> {
+        let Some(i) = self.slot_of(node) else { return Vec::new() };
+        match self.slots[i].script.as_mut().and_then(|s| s.as_v2()) {
+            Some(v) => v.program().vars.iter().map(|x| x.name.clone()).collect(),
+            None => Vec::new(),
+        }
     }
 
     fn store(&mut self, key: &str, c: Compiled) {
@@ -362,17 +573,16 @@ impl ScriptHost {
         Ok(c)
     }
 
-    /// Attach a script file's source to a node (either language).
+    pub fn attach(&mut self, node: NodeId, script: Box<dyn NodeScript>) {
+        self.slots.push(Slot { node, script: Some(script), ready: false, shared: None });
+    }
+
     pub fn attach_source(&mut self, node: NodeId, key: &str, src: &str, exports: Vec<(String, rail_assets::Value)>) -> Result<(), String> {
         match self.compile_any(key, src)? {
-            Compiled::V1(p) => self.attach_rail_script(node, p),
+            Compiled::V1(p) => self.attach(node, Box::new(RailScriptNode::new(p))),
             Compiled::V2(p, s) => self.attach(node, Box::new(V2Node::new(p, exports, key.into(), s))),
         }
         Ok(())
-    }
-
-    pub fn attach(&mut self, node: NodeId, script: Box<dyn NodeScript>) {
-        self.scripts.push((node, script, false));
     }
 
     pub fn attach_plugin(&mut self, node: NodeId, name: &str) -> Result<(), String> {
@@ -382,19 +592,14 @@ impl ScriptHost {
         Ok(())
     }
 
-    pub fn attach_rail_script(&mut self, node: NodeId, program: Rc<Program>) {
-        self.attach(node, Box::new(RailScriptNode::new(program)));
-    }
-
-    /// Attach scripts declared in scene data (`Script(plugin: ..)` /
-    /// `Script(file: ..)` / `Script(source: ..)`); `read` loads files.
-    pub fn attach_from_scene(&mut self, doc: &rail_scene::SceneDoc, ids: &[NodeId], read: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<usize, String> {
+    /// Attach scripts declared in scene data (see `ScriptHost::attach_from_scene`);
+    /// saved groups go to `groups`.
+    pub fn attach_from_scene(&mut self, doc: &rail_scene::SceneDoc, ids: &[NodeId], groups: &mut Vec<(NodeId, Rc<str>)>, read: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<usize, String> {
         let mut n = 0;
-        // Groups saved in the scene.
         for (i, data) in &doc.data {
             if let (Some(rail_assets::Value::List(gs)), Some(node)) = (data.get("groups"), ids.get(*i)) {
                 for g in gs.iter().filter_map(|g| g.as_str()) {
-                    self.bus.groups.push((*node, g.into()));
+                    groups.push((*node, g.into()));
                 }
             }
         }
@@ -419,19 +624,130 @@ impl ScriptHost {
         Ok(n)
     }
 
+    fn script_mut(&mut self, node: NodeId) -> Option<&mut Box<dyn NodeScript>> {
+        self.slots.iter_mut().find(|s| s.node == node).and_then(|s| s.script.as_mut())
+    }
+}
+
+/// Run `f` on the script of `node` from inside another script's call
+/// (`ctx` is the caller's): the script is taken out of its slot while it
+/// runs, with a context for its own node.
+pub fn with_script<T>(ctx: &mut ScriptCtx, node: NodeId, f: impl FnOnce(&mut dyn NodeScript, &mut ScriptCtx) -> Result<T, String>) -> Result<ScriptAt<T>, String> {
+    let Some(world) = ctx.world.as_deref_mut() else { return Ok(ScriptAt::None) };
+    let Some(i) = world.slot_of(node) else { return Ok(ScriptAt::None) };
+    // Running (up this call chain): a Rail Script lends its variables.
+    // `lent`: a call back into the running script (its slot stays as it is).
+    let (mut s, lent): (Box<dyn NodeScript>, bool) = match world.slots[i].take() {
+        Some(s) => (s, false),
+        None => match world.slots[i].shared.clone() {
+            Some(sh) => (Box::new(Reentered { inst: v2::Instance::sharing(sh.program, sh.vars), file: sh.file, src: sh.src }), true),
+            None => return Ok(ScriptAt::Busy),
+        },
+    };
+    if world.depth >= MAX_SCRIPT_CALL_DEPTH {
+        if !lent {
+            world.slots[i].put(s);
+        }
+        return Err(format!("scripts call each other more than {MAX_SCRIPT_CALL_DEPTH} levels deep"));
+    }
+    world.depth += 1;
+    let r = {
+        let mut inner = ScriptCtx {
+            tree: &mut *ctx.tree,
+            node,
+            time: ctx.time,
+            input: ctx.input,
+            emitted: &mut *ctx.emitted,
+            log: &mut *ctx.log,
+            bus: &mut *ctx.bus,
+            world: Some(&mut *world),
+            spawner: reborrow_spawner(&mut ctx.spawner),
+        };
+        f(&mut *s, &mut inner)
+    };
+    world.depth -= 1;
+    // Slots are only added while scripts run, so `i` is still this one.
+    // A call back into a running script leaves its slot as it was.
+    if !lent {
+        world.slots[i].put(s);
+    }
+    r.map(ScriptAt::Ran)
+}
+
+/// Owns the scripts of a scene and drives their callbacks.
+pub struct ScriptHost {
+    /// The scripts, programs and plugins.
+    pub world: ScriptWorld,
+    /// Rail Script v2: signals with arguments, connections, groups, requests.
+    pub bus: v2::api::Bus,
+    emitted: Vec<(NodeId, Rc<str>)>,
+    pub log: Vec<String>,
+    pub errors: Vec<String>,
+    pub time: f64,
+}
+
+impl Default for ScriptHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type Input<'i> = Option<(&'i InputMap, &'i ActionState)>;
+
+impl ScriptHost {
+    pub fn new() -> Self {
+        Self { world: ScriptWorld::default(), bus: v2::api::Bus::default(), emitted: Vec::with_capacity(64), log: Vec::new(), errors: Vec::new(), time: 0.0 }
+    }
+
+    /// Register a Rust plugin under a name usable from scene files.
+    pub fn register(&mut self, name: &str, f: impl Fn() -> Box<dyn NodeScript> + 'static) {
+        self.world.factories.push((name.to_string(), Box::new(f)));
+    }
+
+    /// Compile (or reuse) a program of the older brace syntax, keyed by `key`.
+    pub fn program(&mut self, key: &str, src: &str) -> Result<Rc<Program>, String> {
+        let p = Rc::new(compile(src, SCENE_NATIVES).map_err(|e| format!("{key}: {e}"))?);
+        self.world.store(key, Compiled::V1(p.clone()));
+        Ok(p)
+    }
+
+    /// Attach a script file's source to a node (either language).
+    pub fn attach_source(&mut self, node: NodeId, key: &str, src: &str, exports: Vec<(String, rail_assets::Value)>) -> Result<(), String> {
+        self.world.attach_source(node, key, src, exports)
+    }
+
+    pub fn attach(&mut self, node: NodeId, script: Box<dyn NodeScript>) {
+        self.world.attach(node, script);
+    }
+
+    pub fn attach_plugin(&mut self, node: NodeId, name: &str) -> Result<(), String> {
+        self.world.attach_plugin(node, name)
+    }
+
+    pub fn attach_rail_script(&mut self, node: NodeId, program: Rc<Program>) {
+        self.attach(node, Box::new(RailScriptNode::new(program)));
+    }
+
+    /// Attach scripts declared in scene data (`Script(plugin: ..)` /
+    /// `Script(file: ..)` / `Script(source: ..)`); `read` loads files.
+    pub fn attach_from_scene(&mut self, doc: &rail_scene::SceneDoc, ids: &[NodeId], read: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<usize, String> {
+        self.world.attach_from_scene(doc, ids, &mut self.bus.groups, read)
+    }
+
     /// Replace the program of every Rail Script node using `key` (hot reload);
     /// their `var` state restarts.
     pub fn reload_program(&mut self, key: &str, src: &str) -> Result<usize, String> {
-        let old = self.programs.iter().find(|(k, _)| k == key).map(|(_, p)| p.clone()).ok_or_else(|| format!("{key} is not loaded"))?;
-        let new = self.compile_any(key, src)?;
+        let old = self.world.programs.iter().find(|(k, _)| k == key).map(|(_, p)| p.clone()).ok_or_else(|| format!("{key} is not loaded"))?;
+        let new = self.world.compile_any(key, src)?;
         let mut n = 0;
-        for (_, s, ready) in self.scripts.iter_mut() {
+        for slot in self.world.slots.iter_mut() {
+            let Some(s) = slot.script.as_mut() else { continue };
             match (&old, &new) {
                 (Compiled::V1(old), Compiled::V1(new)) => {
                     if let Some(rail) = s.as_rail_script() {
                         if Rc::ptr_eq(&rail.program, old) {
                             *rail = RailScriptNode::new(new.clone());
-                            *ready = false;
+                            slot.ready = false;
                             n += 1;
                         }
                     }
@@ -456,81 +772,127 @@ impl ScriptHost {
 
     /// The Rail Script (v2) node on `node`, if any.
     pub fn v2_node(&mut self, node: NodeId) -> Option<&mut V2Node> {
-        self.scripts.iter_mut().find(|(n, ..)| *n == node).and_then(|(_, s, _)| s.as_v2())
+        self.world.script_mut(node).and_then(|s| s.as_v2())
+    }
+
+    /// Run `f` on the script in slot `i` with a context for its node; the
+    /// script is out of its slot meanwhile (calls back into it find it
+    /// busy). Errors go to `errors`.
+    fn run_slot(&mut self, i: usize, tree: &mut SceneTree, input: Input<'_>, spawner: &mut Option<&mut dyn Spawner>, f: impl FnOnce(&mut dyn NodeScript, &mut ScriptCtx, &mut bool, &mut Vec<String>)) {
+        let Some(slot) = self.world.slots.get_mut(i) else { return };
+        let node = slot.node;
+        let mut ready = slot.ready;
+        let Some(mut s) = slot.take() else { return };
+        if tree.contains(node) {
+            let mut ctx = ScriptCtx { tree, node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus, world: Some(&mut self.world), spawner: reborrow_spawner(spawner) };
+            f(&mut *s, &mut ctx, &mut ready, &mut self.errors);
+        }
+        let slot = &mut self.world.slots[i];
+        slot.put(s);
+        slot.ready = ready;
+    }
+
+    /// Move tween_property() animations on by `dt`; finished ones say
+    /// tween_finished(property) on their node.
+    fn step_tweens(&mut self, tree: &mut SceneTree, dt: f32, spawner: &mut Option<&mut dyn Spawner>) {
+        use v2::vm::Api;
+        let mut i = 0;
+        while i < self.bus.tweens.len() {
+            self.bus.tweens[i].time += dt;
+            let tw = self.bus.tweens[i].clone();
+            if !tree.contains(tw.node) {
+                self.bus.tweens.remove(i);
+                continue;
+            }
+            let done = tw.time >= tw.duration;
+            let v = if done { tw.to.clone() } else { tw.value() };
+            let r = {
+                let mut ctx = ScriptCtx { tree, node: tw.node, time: self.time, input: None, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus, world: Some(&mut self.world), spawner: reborrow_spawner(spawner) };
+                let mut api = v2::api::SceneApi { ctx: &mut ctx };
+                api.set_prop(tw.node, &tw.prop, &v)
+            };
+            if let Err(e) = r {
+                self.errors.push(format!("tween_property(\"{}\"): {e}", tw.prop));
+                self.bus.tweens.remove(i);
+                continue;
+            }
+            if done {
+                self.bus.tweens.remove(i);
+                self.bus.incoming.push((tw.node, "tween_finished".into(), vec![v2::Val::str(&tw.prop)]));
+                continue;
+            }
+            i += 1;
+        }
     }
 
     /// Call `exit()` on every script (the scene closes or the game stops).
     pub fn shutdown(&mut self, tree: &mut SceneTree) {
-        for (node, s, _) in self.scripts.iter_mut() {
-            if !tree.contains(*node) {
-                continue;
-            }
-            let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input: None, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-            if let Err(e) = s.exit(&mut ctx) {
-                self.errors.push(e);
-            }
+        for i in 0..self.world.slots.len() {
+            self.run_slot(i, tree, None, &mut None, |s, ctx, _, errors| {
+                if let Err(e) = s.exit(ctx) {
+                    errors.push(e);
+                }
+            });
         }
     }
 
     pub fn len(&self) -> usize {
-        self.scripts.len()
+        self.world.slots.len()
     }
 
     /// `var` values of the Rail Script on `node` (empty before its first frame
     /// or for Rust plugins). For live inspection in tools.
     pub fn script_vars(&mut self, node: NodeId) -> Vec<(String, Value)> {
-        for (n, s, _) in self.scripts.iter_mut() {
-            if *n != node {
-                continue;
-            }
-            if let Some(inst) = s.as_rail_script().and_then(|e| e.instance.as_ref()) {
-                return inst.program.global_names().map(str::to_string).zip(inst.globals.iter().cloned()).collect();
-            }
+        if let Some(inst) = self.world.script_mut(node).and_then(|s| s.as_rail_script()).and_then(|e| e.instance.as_ref()) {
+            return inst.program.global_names().map(str::to_string).zip(inst.globals.iter().cloned()).collect();
         }
         Vec::new()
     }
 
     /// A variable of the Rail Script (v2) on `node`.
     pub fn v2_var(&mut self, node: NodeId, name: &str) -> Option<v2::Val> {
-        self.scripts.iter_mut().find(|(n, _, _)| *n == node).and_then(|(_, s, _)| s.as_v2()).and_then(|v| v.var(name))
+        self.v2_node(node).and_then(|v| v.var(name))
+    }
+
+    /// Set a variable of the Rail Script (v2) on `node` (tools and tests);
+    /// false without one of that name.
+    pub fn set_v2_var(&mut self, node: NodeId, name: &str, v: v2::Val) -> bool {
+        let Some(inst) = self.v2_node(node).and_then(|n| n.instance.as_ref()) else { return false };
+        let Some(k) = inst.program.var(name) else { return false };
+        inst.vars.borrow_mut()[k] = v;
+        true
     }
 
     /// Set a `var` of the Rail Script on `node` while it runs.
     pub fn set_script_var(&mut self, node: NodeId, name: &str, v: Value) -> bool {
-        for (n, s, _) in self.scripts.iter_mut() {
-            if *n != node {
-                continue;
-            }
-            if let Some(inst) = s.as_rail_script().and_then(|e| e.instance.as_mut()) {
-                if let Some(i) = inst.program.global_names().position(|g| g == name) {
-                    inst.globals[i] = v;
-                    return true;
-                }
+        if let Some(inst) = self.world.script_mut(node).and_then(|s| s.as_rail_script()).and_then(|e| e.instance.as_mut()) {
+            if let Some(i) = inst.program.global_names().position(|g| g == name) {
+                inst.globals[i] = v;
+                return true;
             }
         }
         false
     }
 
     pub fn is_empty(&self) -> bool {
-        self.scripts.is_empty()
+        self.world.slots.is_empty()
     }
 
     /// The debugger was asked to go on: the paused call continues (it may
     /// stop again at the next step). Errors are collected.
     pub fn debug_resume(&mut self, tree: &mut SceneTree, input: Option<(&InputMap, &ActionState)>) {
-        for (node, s, _) in self.scripts.iter_mut() {
-            let Some(v) = s.as_v2() else { continue };
-            if !v.instance.as_ref().is_some_and(|i| i.debug_paused()) {
-                continue;
-            }
-            let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-            if let Err(e) = v.with(&mut ctx, |i, me, api| i.resume_debug(me, api).map(|_| ())) {
-                self.errors.push(e);
-            }
-            break;
+        let paused = |s: &mut Slot| s.script.as_mut().and_then(|s| s.as_v2()).is_some_and(|v| v.instance.as_ref().is_some_and(|i| i.debug_paused()));
+        if let Some(i) = self.world.slots.iter_mut().position(paused) {
+            self.run_slot(i, tree, input, &mut None, |s, ctx, _, errors| {
+                if let Some(v) = s.as_v2() {
+                    if let Err(e) = v.with(ctx, |i, me, api| i.resume_debug(me, api).map(|_| ())) {
+                        errors.push(e);
+                    }
+                }
+            });
         }
         // A pause whose call is gone (the node was removed): forget it.
-        if v2::debug::is_paused() && !self.scripts.iter_mut().any(|(_, s, _)| s.as_v2().is_some_and(|v| v.instance.as_ref().is_some_and(|i| i.debug_paused()))) {
+        if v2::debug::is_paused() && !self.world.slots.iter_mut().any(paused) {
             v2::debug::reset();
         }
     }
@@ -538,6 +900,12 @@ impl ScriptHost {
     /// Run `ready` (once per script), then `process`, then deliver signals
     /// emitted this frame to every script. Errors are collected, not fatal.
     pub fn update(&mut self, tree: &mut SceneTree, dt: f32, input: Option<(&InputMap, &ActionState)>) {
+        self.update_with(tree, dt, input, None);
+    }
+
+    /// `update` with a spawner, so `spawn_scene()` makes the new nodes at
+    /// once (and scripts get them back).
+    pub fn update_with(&mut self, tree: &mut SceneTree, dt: f32, input: Option<(&InputMap, &ActionState)>, mut spawner: Option<&mut dyn Spawner>) {
         self.time += dt as f64;
         self.emitted.clear();
         self.bus.signals.clear();
@@ -545,7 +913,11 @@ impl ScriptHost {
         let incoming = std::mem::take(&mut self.bus.incoming);
         self.bus.signals.extend(incoming);
         self.bus.dt = dt;
-        self.scripts.retain(|(n, _, _)| tree.contains(*n));
+        self.world.slots.retain(|s| tree.contains(s.node));
+        self.world.depth = 0;
+        if !self.bus.game_paused {
+            self.step_tweens(tree, dt, &mut spawner);
+        }
         // Input actions that changed this frame, for input(event).
         let mut edges: Vec<(&'static str, bool)> = Vec::new();
         if let Some((map, st)) = input {
@@ -558,45 +930,62 @@ impl ScriptHost {
                 }
             }
         }
-        for (node, s, ready) in self.scripts.iter_mut() {
-            let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-            if !*ready {
-                *ready = true;
-                if let Err(e) = s.ready(&mut ctx) {
-                    self.errors.push(e);
+        // Scenes spawned during this loop add slots at the end; they get
+        // ready() and their first frame in the same loop.
+        let mut i = 0;
+        while i < self.world.slots.len() {
+            let edges = &edges;
+            self.run_slot(i, tree, input, &mut spawner, |s, ctx, ready, errors| {
+                if !*ready {
+                    *ready = true;
+                    if let Err(e) = s.ready(ctx) {
+                        errors.push(e);
+                    }
                 }
-            }
-            for (action, pressed) in &edges {
-                if let Err(e) = s.input_event(&mut ctx, action, *pressed) {
-                    self.errors.push(e);
+                for (action, pressed) in edges {
+                    if let Err(e) = s.input_event(ctx, action, *pressed) {
+                        errors.push(e);
+                    }
                 }
-            }
-            if let Err(e) = s.process(&mut ctx, dt) {
-                self.errors.push(e);
-            }
-            if let Err(e) = s.physics(&mut ctx, dt) {
-                self.errors.push(e);
-            }
+                if ctx.bus.game_paused {
+                    if let Err(e) = s.paused(ctx, dt) {
+                        errors.push(e);
+                    }
+                    return;
+                }
+                if let Err(e) = s.process(ctx, dt) {
+                    errors.push(e);
+                }
+                if let Err(e) = s.physics(ctx, dt) {
+                    errors.push(e);
+                }
+            });
+            i += 1;
         }
         // Signals with arguments: connections first, then waiting coroutines.
         let mut k = 0;
         while k < self.bus.signals.len() {
             let (from, name, args) = self.bus.signals[k].clone();
             let targets: Vec<(NodeId, Rc<str>)> = self.bus.connections.iter().filter(|c| c.from == from && *c.signal == *name).map(|c| (c.to, c.method.clone())).collect();
-            for (node, s, _) in self.scripts.iter_mut() {
-                let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-                for (to, method) in &targets {
-                    if to == node {
-                        match s.call_method(&mut ctx, method, &args) {
-                            Ok(true) => {}
-                            Ok(false) => self.errors.push(format!("signal '{name}' is connected to '{method}', but that node's script has no such function")),
-                            Err(e) => self.errors.push(e),
+            let mut i = 0;
+            while i < self.world.slots.len() {
+                let node = self.world.slots[i].node;
+                let (targets, name, args) = (&targets, &name, &args);
+                self.run_slot(i, tree, input, &mut spawner, |s, ctx, _, errors| {
+                    for (to, method) in targets {
+                        if *to == node {
+                            match s.call_method(ctx, method, args) {
+                                Ok(true) => {}
+                                Ok(false) => errors.push(format!("signal '{name}' is connected to '{method}', but that node's script has no such function")),
+                                Err(e) => errors.push(e),
+                            }
                         }
                     }
-                }
-                if let Err(e) = s.signal_args(&mut ctx, from, &name, &args) {
-                    self.errors.push(e);
-                }
+                    if let Err(e) = s.signal_args(ctx, from, name, args) {
+                        errors.push(e);
+                    }
+                });
+                i += 1;
             }
             k += 1;
             if k > 1024 {
@@ -608,19 +997,20 @@ impl ScriptHost {
         let calls = std::mem::take(&mut self.bus.calls);
         for (to, method, args) in calls {
             let mut found = false;
-            for (node, s, _) in self.scripts.iter_mut() {
-                if *node != to {
-                    continue;
+            let mut i = 0;
+            while i < self.world.slots.len() {
+                if self.world.slots[i].node == to {
+                    let (method, args, found) = (&method, &args, &mut found);
+                    self.run_slot(i, tree, input, &mut spawner, |s, ctx, _, errors| match s.call_method(ctx, method, args) {
+                        Ok(true) => *found = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            *found = true;
+                            errors.push(e);
+                        }
+                    });
                 }
-                let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-                match s.call_method(&mut ctx, &method, &args) {
-                    Ok(true) => found = true,
-                    Ok(false) => {}
-                    Err(e) => {
-                        found = true;
-                        self.errors.push(e);
-                    }
-                }
+                i += 1;
             }
             if !found {
                 let name = tree.get(to).map(|n| n.name.as_str().to_string()).unwrap_or_default();
@@ -630,11 +1020,15 @@ impl ScriptHost {
         let mut k = 0;
         while k < self.emitted.len() {
             let (from, name) = self.emitted[k].clone();
-            for (node, s, _) in self.scripts.iter_mut() {
-                let mut ctx = ScriptCtx { tree, node: *node, time: self.time, input, emitted: &mut self.emitted, log: &mut self.log, bus: &mut self.bus };
-                if let Err(e) = s.signal(&mut ctx, from, &name) {
-                    self.errors.push(e);
-                }
+            let mut i = 0;
+            while i < self.world.slots.len() {
+                let name = &name;
+                self.run_slot(i, tree, input, &mut spawner, |s, ctx, _, errors| {
+                    if let Err(e) = s.signal(ctx, from, name) {
+                        errors.push(e);
+                    }
+                });
+                i += 1;
             }
             k += 1;
             if k > 1024 {
@@ -644,7 +1038,6 @@ impl ScriptHost {
         }
     }
 }
-
 
 fn exports_of(data: &rail_assets::Value) -> Vec<(String, rail_assets::Value)> {
     match data.get("exports") {

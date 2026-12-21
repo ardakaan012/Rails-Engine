@@ -11,11 +11,14 @@ rail-input = { path = "../rail-input" }
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
 minifb = { version = "0.29", optional = true }
+gilrs = { version = "0.11", optional = true, default-features = false, features = ["xinput"] }
 
 [features]
 # Real desktop window (Windows, Linux X11/Wayland, macOS): winit + softbuffer,
 # with mouse capture for first-person look.
-window = ["dep:winit", "dep:softbuffer"]
+window = ["dep:winit", "dep:softbuffer", "gamepad"]
+# Gamepads (XInput / evdev / ...) through gilrs: `Gamepads`.
+gamepad = ["dep:gilrs"]
 # Older minifb window (no mouse capture). Used only when `window` is off.
 window-minifb = ["dep:minifb"]
 

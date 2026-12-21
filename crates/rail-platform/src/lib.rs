@@ -12,6 +12,11 @@
 use rail_input::RawInput;
 use std::time::Instant;
 
+#[cfg(feature = "gamepad")]
+pub mod gamepad;
+#[cfg(feature = "gamepad")]
+pub use gamepad::Gamepads;
+
 #[cfg(feature = "window")]
 pub mod window_winit;
 #[cfg(feature = "window")]
@@ -21,6 +26,15 @@ pub use window_winit::DesktopWindow;
 pub mod window_minifb;
 #[cfg(all(feature = "window-minifb", not(feature = "window")))]
 pub use window_minifb::DesktopWindow;
+
+/// A change to the window asked for by the game (`Display.*` in scripts).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowRequest {
+    /// Borderless fullscreen on the current monitor, or back to a window.
+    Fullscreen(bool),
+    /// The window's inner size in pixels.
+    Size(u32, u32),
+}
 
 pub trait Platform {
     /// Refresh `input`. Returns false when the app should quit.
@@ -39,6 +53,8 @@ pub trait Platform {
     /// This frame (`w × h`, aspect-fit) was shown in the window by someone
     /// else (the GPU, drawing straight to it): `present` was not called.
     fn shown_elsewhere(&mut self, _w: usize, _h: usize) {}
+    /// Change the window (platforms without one ignore this).
+    fn apply_window(&mut self, _r: WindowRequest) {}
 }
 
 /// Monotonic clock.

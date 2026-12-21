@@ -97,6 +97,36 @@ control's own script), so your scripts can still have variables called
 The UI works while the game runs. When the game is paused, scripts don't
 run, so buttons don't react either.
 
+## Input controls: text fields, sliders, check boxes, lists, scrolling
+
+| Control | What it does | Signal (with the new value) | Script properties |
+|---|---|---|---|
+| **LineEdit** | One line of text the player types (Backspace deletes, Enter submits). | `text_changed(text)`, `text_submitted(text)` | `text`, `editable`, `secret` (shows `*`), `max_length` (0: no limit) |
+| **HSlider** / **VSlider** | A knob dragged along a bar. | `value_changed(value)` | `value`, `min_value`, `max_value`, `step` (0: any value) |
+| **CheckBox** | A box to tick; its text is beside it. | `toggled(on)` | `button_pressed` (or `checked`), `disabled`, `text` |
+| **OptionButton** | A button that opens a list; one item per line of its text. | `item_selected(index)` | `selected` (line, from 0; -1: none), `text` (`"Low\nMedium\nHigh"`) |
+| **ScrollContainer** | Stacks its children in one column, shows only what fits in its box; the mouse wheel (and its bar) scrolls. | – | `scroll_vertical` (pixels from the top) |
+
+They take the keyboard focus like buttons (Tab), so Enter ticks a focused
+CheckBox or opens a focused OptionButton. A settings menu:
+
+```
+func ready():
+    $Volume.connect("value_changed", self, "_on_volume")
+    $Fullscreen.connect("toggled", self, "_on_fullscreen")
+    $Quality.connect("item_selected", self, "_on_quality")
+func _on_volume(v):
+    Audio.set_bus_volume_db("Master", linear_to_db(v / 100.0))
+func _on_fullscreen(on):
+    Display.set_fullscreen(on)
+func _on_quality(i):
+    print("quality ", $Quality.text.split("\n")[i])
+```
+
+In the scene file: `LineEdit(size: 20, max_length: 16, secret: false)`,
+`HSlider(value: 50, min: 0, max: 100, step: 1)`, `CheckBox(checked: true)`,
+`OptionButton(selected: 1)`, `ScrollContainer(scroll: 0)`.
+
 ## Themes
 
 A theme (`.rtheme` file) gives the font and the default look of Panels,

@@ -266,6 +266,9 @@ pub const DOCS: &[(&str, &str)] = &[
     ("ready", "func ready(): called once, before the node's first frame."),
     ("update", "func update(delta): called every frame. delta is the time since the last frame, in seconds."),
     ("physics_update", "func physics_update(delta): called every frame after update()."),
+    ("paused_update", "func paused_update(delta): called every frame while the game is paused (Game.set_paused(true)), instead of update() and physics_update()."),
+    ("Game", "Game.quit(), Game.set_paused(on), Game.is_paused(), Game.set_time_scale(x), Game.get_time_scale(), Game.get_fps(): the running game."),
+    ("Display", "Display.set_fullscreen(on), Display.is_fullscreen(), Display.set_window_size(w, h), Display.get_window_size(), Display.set_vsync(on), Display.is_vsync(): the game's window."),
     ("input", "func input(event): called when an input action is pressed or released. event.action is its name, event.pressed is true or false."),
     ("exit", "func exit(): called when the node leaves the game (scene closed or game stopped)."),
     ("position", "position: where the node is, relative to its parent. Vec3 in 3D (meters), Vec2 in 2D (pixels, y down)."),
@@ -304,8 +307,8 @@ pub const DOCS: &[(&str, &str)] = &[
     ("get_root_rotation", "get_root_rotation() -> float: how far root motion turned it in the last frame (radians, + = left)."),
     ("apply_impulse", "apply_impulse(impulse): pushes a RigidBody3D or RigidBody2D (impulse = mass × change of velocity; pixels in 2D)."),
     ("set_linear_velocity", "set_linear_velocity(velocity): sets a rigid body's speed and direction (m/s, or pixels/s in 2D)."),
-    ("raycast", "raycast(from: Vec3, to: Vec3) -> Dictionary: {} when nothing is hit, else {\"node\": the body hit, \"position\": ..., \"normal\": the surface's direction}."),
-    ("spawn_scene", "spawn_scene(\"res://file.rscn\"): adds a scene next to this node at the end of the frame."),
+    ("raycast", "raycast(from: Vec3, to: Vec3, mask: int = all) -> Dictionary: {} when nothing is hit, else {\"node\": the body hit, \"position\": ..., \"normal\": the surface's direction}. With a mask only bodies on those layers are hit; areas and loose meshes are passed through."),
+    ("spawn_scene", "spawn_scene(\"res://file.rscn\", parent = null) -> Node: adds a scene next to this node (or under parent) at once and returns its root: var b = spawn_scene(\"res://bullet.rscn\"); b.position = position; b.setup(dir)."),
     ("change_scene", "change_scene(\"res://file.rscn\"): switches to another scene."),
     ("play_sound", "play_sound(\"res://file.wav\"): plays a sound file (.wav or .ogg) once, on the SFX bus."),
     ("play_animation", "play_animation(\"name\"): plays an animation on this node's Animator child (or on this node, if it is one)."),
@@ -317,7 +320,9 @@ pub const DOCS: &[(&str, &str)] = &[
     ("map_to_local", "map_to_local(cell) -> Vec2: the middle of a TileMap2D cell, in the map's pixels."),
     ("clear", "clear(): empty every cell of a TileMap2D."),
     ("get_used_cells", "get_used_cells() -> Array: every painted cell of a TileMap2D (Vec2s)."),
-    ("make_current", "make_current(): this Camera2D shows the game from now on (the others stop being current)."),
+    ("make_current", "make_current(): this Camera2D or Camera3D shows the game from now on (the others stop being current)."),
+    ("set_bone_rotation", "set_bone_rotation(bone, rotation): on a MeshInstance3D with a skinned model: turn the bone (Vec3, radians, like rotation) on top of the animation, before IK. Vec3(0, 0, 0): back to the animation alone."),
+    ("set_bone_scale", "set_bone_scale(bone, scale): on a MeshInstance3D with a skinned model: scale the bone (and the bones below it) on top of the animation; 1: normal."),
     ("get_screen_center_position", "get_screen_center_position() -> Vec2: the middle of what the 2D game shows, in scene pixels (where the Camera2D looks, inside its limits)."),
     ("get_global_mouse_position", "get_global_mouse_position() -> Vec2: the mouse in 2D scene pixels, through the Camera2D (for aiming or clicking on things)."),
     ("zoom", "zoom: how close a Camera2D is (2 = things look twice as big)."),
@@ -357,8 +362,57 @@ pub const DOCS: &[(&str, &str)] = &[
     ("set_param", "set_param(\"name\", value): on an AnimationTree (or a node with one as child): sets a tree parameter: a blend amount, a speed for a blend space, or a condition (true/false) for state machine transitions."),
     ("travel", "travel(\"state\"): on an AnimationTree: goes to that state of its state machine (cross-fading as its transition says). The tree emits state_changed(name)."),
     ("get_state", "get_state() -> String: the current state of the AnimationTree's state machine."),
+    ("min_value", "min_value: the smallest value of a HSlider / VSlider."),
+    ("step", "step: a slider's values are multiples of this (0: any value)."),
+    ("button_pressed", "button_pressed: a CheckBox is ticked (true / false). Signal toggled(on)."),
+    ("selected", "selected: the chosen item of an OptionButton (its line in text, from 0; -1: none). Signal item_selected(index)."),
+    ("scroll_vertical", "scroll_vertical: how far a ScrollContainer is scrolled, in pixels from the top."),
+    ("editable", "editable: this LineEdit can be typed in while the game runs."),
+    ("secret", "secret: a LineEdit shows * instead of the letters (passwords)."),
+    ("max_length", "max_length: the most characters a LineEdit takes (0: no limit)."),
+    ("tr", "tr(\"KEY\") -> str: the key's text in the chosen language (translations/*.csv); the key itself when it is not there."),
+    ("Game.set_locale", "Game.set_locale(\"tr\") -> bool: show the game in another language (a column of translations/*.csv)."),
+    ("Game.get_locale", "Game.get_locale() -> str: the chosen language's code."),
+    ("Game.get_locales", "Game.get_locales() -> Array: the languages in the translation files."),
+    ("start_simulation", "start_simulation(): a Ragdoll3D's model falls limp (physics moves its bones)."),
+    ("stop_simulation", "stop_simulation(): the Ragdoll3D gives the bones back to the animation."),
+    ("is_simulating", "is_simulating() -> bool: is the Ragdoll3D's simulation running?"),
+    ("progress", "progress: how many meters along its Path3D a PathFollow3D sits."),
+    ("progress_ratio", "progress_ratio: the same as a part of the path, 0 (start) to 1 (end)."),
+    ("rotate", "rotate: a PathFollow3D turns so its -Z points along the path."),
+    ("closed", "closed: a Path3D joins its last point back to the first."),
+    ("get_path_length", "get_path_length() -> float: a Path3D's length in meters."),
+    ("get_point_count", "get_point_count() -> int: how many points a Path3D has."),
+    ("get_point", "get_point(i) -> Vec3: point i of a Path3D (in its own space)."),
+    ("set_point", "set_point(i, Vec3): move point i of a Path3D."),
+    ("add_point", "add_point(Vec3): add a point at the end of a Path3D."),
+    ("clear_points", "clear_points(): remove all of a Path3D's points."),
+    ("sample_path", "sample_path(meters) -> Vec3: the spot that far along a Path3D (its own space)."),
+    ("get_forward", "get_forward() -> Vec3: where the node faces (its -Z axis) in the world, length 1."),
+    ("get_right", "get_right() -> Vec3: the node's right (+X axis) in the world, length 1."),
+    ("get_up", "get_up() -> Vec3: the node's up (+Y axis) in the world, length 1."),
+    ("start", "start(seconds = wait_time): starts a Timer counting down; it says timeout() at the end."),
+    ("is_stopped", "is_stopped() -> bool: the Timer is not counting."),
+    ("tween_property", "tween_property(node, \"property\", to, seconds, ease = \"linear\") -> float: slides a property to a value (ease: linear, in, out, in_out). Returns the time: await wait(tween_property(...))."),
+    ("move_toward", "move_toward(from, to, delta): a number or vector moved toward to by at most delta."),
+    ("lerp_angle", "lerp_angle(from, to, t): between two angles in radians, the short way round."),
+    ("time_left", "time_left: seconds until a Timer's timeout()."),
+    ("wait_time", "wait_time: a Timer's time in seconds."),
+    ("global_rotation", "global_rotation: the node's rotation in the world, in radians (read only)."),
+    ("get_joy_axis", "Input.get_joy_axis(\"left_x\"): a gamepad stick (-1..1) or trigger (0..1): left_x, left_y, right_x, right_y, trigger_left, trigger_right."),
+    ("get_joy_vector", "Input.get_joy_vector(\"left\" or \"right\") -> Vec2: a gamepad stick as a direction."),
+    ("is_joy_connected", "Input.is_joy_connected() -> bool: a gamepad is plugged in."),
+    ("light_energy", "light_energy: how strong an OmniLight3D, SpotLight3D or DirectionalLight3D is (float)."),
+    ("omni_range", "omni_range: how far an OmniLight3D reaches, in meters."),
+    ("spot_range", "spot_range: how far a SpotLight3D reaches, in meters."),
+    ("spot_angle", "spot_angle: half the opening of a SpotLight3D's cone, in degrees (1..89)."),
     ("look_at", "look_at(target: Vec3): turns the node so its front (-Z) faces the target."),
+    ("has_method", "node.has_method(\"name\") -> bool: the node's script has this function (or the node has this built-in method)."),
+    ("call", "node.call(\"name\", args...): calls a function of the node's script (or a built-in method) by name; returns its result."),
+    ("get", "node.get(\"name\"): a property of the node or a variable of its script, by name."),
+    ("set", "node.set(\"name\", value): sets a property of the node or a variable of its script, by name."),
     ("restart", "restart(): on a CPUParticles3D: clears its particles and sends them out again from the start (also turns emitting on)."),
+    ("play_at", "play_at(position): on an AudioSource: one more copy of its sound, started at a world point (Vec3) with its volume and pitch; it stays there and nothing else stops (hits, footsteps)."),
     ("emit_burst", "emit_burst(count): on a CPUParticles3D: sends out count particles at once, whether it is emitting or not (a hit, a spark)."),
     ("emitting", "emitting: a CPUParticles3D sends out particles while true. Setting it to true starts a new cycle; a one_shot node sets it to false itself, then emits finished() when its last particle is gone."),
     ("amount", "amount: how many particles a CPUParticles3D has alive at most (1 to 4096)."),
@@ -566,5 +620,155 @@ mod tests {
         assert_eq!(line_start(t, 3), 5);
         assert_eq!(index_of(t, 3, 2), 6);
         assert_eq!(index_of(t, 9, 1), t.len());
+    }
+}
+
+// ------------------------------------------------------------ multi-cursor
+
+/// One edit typed at every caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretEdit<'a> {
+    Insert(&'a str),
+    Backspace,
+    Delete,
+}
+
+/// A move of every caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+fn floor_char(text: &str, mut i: usize) -> usize {
+    i = i.min(text.len());
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Carets (byte offsets) sorted, on char boundaries, without doubles.
+pub fn tidy_carets(text: &str, carets: &[usize]) -> Vec<usize> {
+    let mut v: Vec<usize> = carets.iter().map(|&c| floor_char(text, c)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Type `e` at every caret; returns the carets after it (tidied).
+pub fn edit_carets(text: &mut String, carets: &[usize], e: CaretEdit) -> Vec<usize> {
+    let carets = tidy_carets(text, carets);
+    let mut out = Vec::with_capacity(carets.len());
+    // From the last caret back, so earlier offsets stay right; the ones
+    // done already (further on) shift by each edit.
+    for &c in carets.iter().rev() {
+        let (pos, delta): (usize, isize) = match e {
+            CaretEdit::Insert(s) => {
+                text.insert_str(c, s);
+                (c + s.len(), s.len() as isize)
+            }
+            CaretEdit::Backspace => match text[..c].chars().next_back() {
+                Some(ch) => {
+                    let p = c - ch.len_utf8();
+                    text.replace_range(p..c, "");
+                    (p, -(ch.len_utf8() as isize))
+                }
+                None => (c, 0),
+            },
+            CaretEdit::Delete => match text[c..].chars().next() {
+                Some(ch) => {
+                    text.replace_range(c..c + ch.len_utf8(), "");
+                    (c, -(ch.len_utf8() as isize))
+                }
+                None => (c, 0),
+            },
+        };
+        for o in out.iter_mut() {
+            *o = (*o as isize + delta) as usize;
+        }
+        out.push(pos);
+    }
+    tidy_carets(text, &out)
+}
+
+fn caret_line_start(text: &str, c: usize) -> usize {
+    text[..c].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn caret_line_end(text: &str, c: usize) -> usize {
+    text[c..].find('\n').map_or(text.len(), |i| c + i)
+}
+
+/// The caret `c` moved by `m` (Up/Down keep the column in chars, as far
+/// as the other line allows; at the first/last line they stay).
+pub fn move_caret(text: &str, c: usize, m: CaretMove) -> usize {
+    let c = floor_char(text, c);
+    match m {
+        CaretMove::Left => text[..c].chars().next_back().map_or(c, |ch| c - ch.len_utf8()),
+        CaretMove::Right => text[c..].chars().next().map_or(c, |ch| c + ch.len_utf8()),
+        CaretMove::Home => caret_line_start(text, c),
+        CaretMove::End => caret_line_end(text, c),
+        CaretMove::Up | CaretMove::Down => {
+            let start = caret_line_start(text, c);
+            let col = text[start..c].chars().count();
+            let other = if m == CaretMove::Up {
+                if start == 0 {
+                    return c;
+                }
+                caret_line_start(text, start - 1)
+            } else {
+                let end = caret_line_end(text, c);
+                if end == text.len() {
+                    return c;
+                }
+                end + 1
+            };
+            let other_end = caret_line_end(text, other);
+            text[other..other_end].char_indices().nth(col).map_or(other_end, |(i, _)| other + i)
+        }
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+
+    #[test]
+    fn typing_at_several_carets() {
+        let mut t = String::from("var a\nvar b\nvar c");
+        // At the end of each line.
+        let c = edit_carets(&mut t, &[5, 11, 17], CaretEdit::Insert(" := 0"));
+        assert_eq!(t, "var a := 0\nvar b := 0\nvar c := 0");
+        assert_eq!(c, vec![10, 21, 32]);
+        let c = edit_carets(&mut t, &c, CaretEdit::Backspace);
+        assert_eq!(t, "var a := \nvar b := \nvar c := ");
+        let c = edit_carets(&mut t, &c, CaretEdit::Insert("ş"));
+        assert_eq!(t, "var a := ş\nvar b := ş\nvar c := ş");
+        // Delete at the line starts.
+        let starts: Vec<usize> = c.iter().map(|&x| caret_line_start(&t, x)).collect();
+        let c = edit_carets(&mut t, &starts, CaretEdit::Delete);
+        assert_eq!(t, "ar a := ş\nar b := ş\nar c := ş");
+        assert_eq!(c, vec![0, 11, 22]);
+        // Two carets in one place count once; Backspace at 0 does nothing.
+        let mut u = String::from("ab");
+        assert_eq!(edit_carets(&mut u, &[0, 0, 2], CaretEdit::Backspace), vec![0, 1]);
+        assert_eq!(u, "a");
+    }
+
+    #[test]
+    fn carets_move_by_char_and_line() {
+        let t = "abc\nş\nlonger line";
+        assert_eq!(move_caret(t, 2, CaretMove::Down), 6, "column 2 does not fit: end of 'ş'");
+        assert_eq!(move_caret(t, 6, CaretMove::Down), 8, "column 1 of the next line");
+        assert_eq!(move_caret(t, 8, CaretMove::Up), 6);
+        assert_eq!(move_caret(t, 1, CaretMove::Up), 1, "first line: stays");
+        assert_eq!(move_caret(t, 6, CaretMove::Left), 4, "back over the two-byte ş");
+        assert_eq!(move_caret(t, 4, CaretMove::Right), 6);
+        assert_eq!((move_caret(t, 9, CaretMove::Home), move_caret(t, 9, CaretMove::End)), (7, t.len()));
     }
 }

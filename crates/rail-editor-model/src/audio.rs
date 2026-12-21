@@ -217,12 +217,14 @@ impl SoundPreview {
             return Err(format!("{rel}: paths may not leave the project folder"));
         }
         let bytes = std::fs::read(base.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        let v = if bytes.starts_with(b"OggS") {
+        // As the game plays it: with its import settings.
+        let imp = rail_scene::library::read_sound_import(&base.join(rail_scene::library::sound_import_path(rel))).unwrap_or_default();
+        let v = if bytes.starts_with(b"OggS") && imp.is_default() {
             let s = rail_audio::vorbis::OggStream::new(Arc::from(bytes)).map_err(|e| format!("{rel}: {e}"))?;
             self.lock().play_stream(Box::new(s), p)
         } else {
             let s = rail_audio::decode(&bytes).map_err(|e| format!("{rel}: {e}"))?;
-            self.lock().play(Arc::new(s), p)
+            self.lock().play(Arc::new(imp.apply(s)), p)
         };
         self.voice = Some(v);
         self.playing = Some(rel.to_string());

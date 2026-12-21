@@ -1,7 +1,8 @@
 //! The Script workspace: tabs for open scripts and a code editor with
 //! syntax colors, line numbers, auto-indent, bracket matching, find and
 //! replace (Ctrl+F / Ctrl+H), go to line (Ctrl+G), autocomplete
-//! (Ctrl+Space, or while typing), an error underline and error bar that
+//! (Ctrl+Space, or while typing), several carets (Alt+Click,
+//! Ctrl+Alt+Up/Down), an error underline and error bar that
 //! check as you type, and docs when hovering engine names.
 
 use crate::app::EditorApp;
@@ -58,6 +59,10 @@ pub struct EditorTools {
     /// Autocomplete: (word start byte, suggestions, selected).
     complete: Option<(usize, Vec<Completion>, usize)>,
     last_len: usize,
+    /// Extra carets (byte offsets; the editor's own cursor is the main
+    /// one), and the script they belong to.
+    carets: Vec<usize>,
+    carets_for: String,
 }
 
 fn byte_of_char(text: &str, ci: usize) -> usize {
@@ -159,6 +164,7 @@ pub fn script_workspace(app: &mut EditorApp, ui: &mut egui::Ui) {
     // Breakpoints of this script (click a line number to set or clear one).
     let bp_file = app.scripts[app.current_script].rel.clone();
     let bp_lines: Vec<u32> = app.dbg.breakpoints.iter().filter(|(f, _)| *f == bp_file).map(|(_, l)| *l).collect();
+    let stopped_line = crate::debugger::paused_line(&app.dbg, &bp_file);
     let t = &mut app.code_tools;
     let s = &mut app.scripts[app.current_script];
     ui.horizontal(|ui| {
@@ -178,7 +184,7 @@ pub fn script_workspace(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui.selectable_label(t.goto_open, "#  Go to Line").on_hover_text("Jump to a line number (Ctrl+G).").clicked() {
             t.goto_open = !t.goto_open;
         }
-        ui.label(RichText::new("Ctrl+Space: suggestions  ·  hover a name for help").color(theme::text_dim()));
+        ui.label(RichText::new("Ctrl+Space: suggestions  ·  Alt+Click: more carets  ·  hover a name for help").color(theme::text_dim()));
     });
 
     // ---- shortcuts
@@ -296,7 +302,93 @@ pub fn script_workspace(app: &mut EditorApp, ui: &mut egui::Ui) {
     let row_h = ui.fonts(|f| f.row_height(&font));
     let edit_id = ui.id().with(("code", &s.rel));
     let before_len = s.text.len();
-    let cursor_now = egui::TextEdit::load_state(ui.ctx(), edit_id).and_then(|st| st.cursor.char_range()).map(|r| byte_of_char(&s.text, r.primary.index));
+    let mut cursor_now = egui::TextEdit::load_state(ui.ctx(), edit_id).and_then(|st| st.cursor.char_range()).map(|r| byte_of_char(&s.text, r.primary.index));
+    // ---- several carets (Alt+Click, Ctrl+Alt+↑/↓): typing goes to all.
+    if t.carets_for != s.rel {
+        t.carets.clear();
+        t.carets_for = s.rel.clone();
+    }
+    let focused = ui.memory(|m| m.has_focus(edit_id));
+    if let (true, Some(p)) = (focused, cursor_now) {
+        let (add_up, add_down) = ui.input_mut(|i| {
+            let m = Modifiers { alt: true, ..Modifiers::COMMAND };
+            (i.consume_key(m, Key::ArrowUp), i.consume_key(m, Key::ArrowDown))
+        });
+        if add_up || add_down {
+            let all = t.carets.iter().copied().chain([p]);
+            let from = if add_up { all.min() } else { all.max() }.unwrap_or(p);
+            let to = code::move_caret(&s.text, from, if add_up { code::CaretMove::Up } else { code::CaretMove::Down });
+            if to != from {
+                // The main cursor goes to the new line; the old place stays a caret.
+                t.carets.push(p);
+                t.carets = code::tidy_carets(&s.text, &t.carets);
+                cursor_now = Some(to);
+                let mut st = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(char_of_byte(&s.text, to)))));
+                st.store(ui.ctx(), edit_id);
+            }
+        }
+        if !t.carets.is_empty() && t.complete.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            t.carets.clear();
+        }
+    }
+    if let (true, Some(p), false) = (focused, cursor_now, t.carets.is_empty()) {
+        let taken: Vec<egui::Event> = ui.input_mut(|i| {
+            let mut taken = Vec::new();
+            i.events.retain(|e| {
+                let ours = match e {
+                    egui::Event::Text(_) | egui::Event::Paste(_) => true,
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        !modifiers.command && !modifiers.alt && !modifiers.shift && matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)
+                    }
+                    _ => false,
+                };
+                if ours {
+                    taken.push(e.clone());
+                }
+                !ours
+            });
+            taken
+        });
+        if !taken.is_empty() {
+            let mut all = t.carets.clone();
+            all.push(p);
+            all = code::tidy_carets(&s.text, &all);
+            let mut main = all.iter().position(|&c| c == code::tidy_carets(&s.text, &[p])[0]).unwrap_or(0);
+            for e in taken {
+                let edit = match &e {
+                    egui::Event::Text(x) | egui::Event::Paste(x) => Some(code::CaretEdit::Insert(x)),
+                    egui::Event::Key { key: Key::Backspace, .. } => Some(code::CaretEdit::Backspace),
+                    egui::Event::Key { key: Key::Delete, .. } => Some(code::CaretEdit::Delete),
+                    egui::Event::Key { key: Key::Enter, .. } => Some(code::CaretEdit::Insert("\n")),
+                    egui::Event::Key { key: Key::Tab, .. } => Some(code::CaretEdit::Insert("    ")),
+                    _ => None,
+                };
+                match edit {
+                    Some(ed) => all = code::edit_carets(&mut s.text, &all, ed),
+                    None => {
+                        let m = match &e {
+                            egui::Event::Key { key: Key::ArrowLeft, .. } => code::CaretMove::Left,
+                            egui::Event::Key { key: Key::ArrowRight, .. } => code::CaretMove::Right,
+                            egui::Event::Key { key: Key::ArrowUp, .. } => code::CaretMove::Up,
+                            egui::Event::Key { key: Key::ArrowDown, .. } => code::CaretMove::Down,
+                            egui::Event::Key { key: Key::Home, .. } => code::CaretMove::Home,
+                            _ => code::CaretMove::End,
+                        };
+                        all = code::tidy_carets(&s.text, &all.iter().map(|&c| code::move_caret(&s.text, c, m)).collect::<Vec<_>>());
+                    }
+                }
+                main = main.min(all.len().saturating_sub(1));
+            }
+            let primary = all.get(main).copied().unwrap_or(0);
+            t.carets = all.into_iter().filter(|&c| c != primary).collect();
+            cursor_now = Some(primary);
+            let mut st = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(char_of_byte(&s.text, primary)))));
+            st.store(ui.ctx(), edit_id);
+        }
+    }
+    t.carets.retain(|&c| c <= s.text.len());
     let brackets = cursor_now.and_then(|c| code::matching_bracket(&s.text, c));
     let err_range = s.error.as_ref().filter(|e| e.line > 0).map(|e| {
         let at = code::index_of(&s.text, e.line, e.col.max(1));
@@ -311,7 +403,7 @@ pub fn script_workspace(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
             let lines = s.text.lines().count().max(1) + usize::from(s.text.ends_with('\n'));
             let err = s.error.as_ref().map(|e| e.line).unwrap_or(0);
-            let stopped = crate::debugger::paused_line(&s.rel).map(|l| l as usize);
+            let stopped = stopped_line.map(|l| l as usize);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(2.0);
@@ -359,6 +451,22 @@ pub fn script_workspace(app: &mut EditorApp, ui: &mut egui::Ui) {
                 let r = out.galley.pos_from_ccursor(egui::text::CCursor::new(ci)).translate(out.galley_pos.to_vec2());
                 ui.scroll_to_rect(r.expand(40.0), Some(egui::Align::Center));
                 out.response.request_focus();
+            }
+            // Alt+Click: one more caret (the cursor's old place stays one);
+            // a plain click: back to one.
+            if out.response.clicked() {
+                if ui.input(|i| i.modifiers.alt) {
+                    if let Some(p) = cursor_now {
+                        t.carets.push(p);
+                        t.carets = code::tidy_carets(&s.text, &t.carets);
+                    }
+                } else {
+                    t.carets.clear();
+                }
+            }
+            for &c in &t.carets {
+                let r = out.galley.pos_from_ccursor(egui::text::CCursor::new(char_of_byte(&s.text, c))).translate(out.galley_pos.to_vec2());
+                ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0_f32, theme::accent()));
             }
             output = Some(out);
         });

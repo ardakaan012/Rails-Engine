@@ -47,7 +47,7 @@ pub struct MeshLibrary {
     themes: Vec<(String, Arc<crate::theme::Theme>)>,
     /// Sound files (.wav, .ogg) by path: the file's bytes (decoded by the
     /// runtime) and a change counter (bumped on reload).
-    sounds: Vec<(String, Arc<[u8]>, u32)>,
+    sounds: Vec<(String, Arc<[u8]>, u32, rail_audio::SoundImport)>,
     /// The square mesh and soft dot particles are drawn with (made once).
     particle_look: Option<rail_fx::ParticleLook>,
     /// AnimatedSprite2D animation files (`.rframes`) by path.
@@ -80,52 +80,136 @@ impl Default for AnimLibHandle {
     }
 }
 
+/// `<sound>.import`: a sound's import settings.
+pub fn sound_import_path(rel: &str) -> String {
+    format!("{rel}.import")
+}
+
+/// A sound's import settings file (`SoundImport(gain_db: -3, mono: true)`);
+/// None when there is none. Errors: a broken file.
+pub fn read_sound_import(path: &Path) -> Option<rail_audio::SoundImport> {
+    let src = std::fs::read_to_string(path).ok()?;
+    parse_sound_import(&src).ok()
+}
+
+pub fn parse_sound_import(src: &str) -> Result<rail_audio::SoundImport, String> {
+    let v = rail_assets::parse_ron(src).map_err(|e| e.to_string())?;
+    if v.name() != Some("SoundImport") {
+        return Err("a sound import file must contain SoundImport(..)".into());
+    }
+    let d = rail_audio::SoundImport::DEFAULT;
+    let b = |k: &str, def: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(def);
+    Ok(rail_audio::SoundImport {
+        gain_db: v.get("gain_db").and_then(|x| x.as_f32()).filter(|x| x.is_finite()).unwrap_or(d.gain_db).clamp(-60.0, 24.0),
+        normalize: b("normalize", d.normalize),
+        trim: b("trim", d.trim),
+        mono: b("mono", d.mono),
+        max_rate: v.get("max_rate").and_then(|x| x.as_u32()).unwrap_or(d.max_rate),
+    })
+}
+
+/// Write a sound's import settings (the defaults: the file is removed).
+pub fn write_sound_import(path: &Path, s: &rail_audio::SoundImport) -> Result<(), String> {
+    use rail_assets::value::Value;
+    if s.is_default() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok(());
+    }
+    let v = Value::st(
+        "SoundImport",
+        vec![("gain_db", Value::num(s.gain_db)), ("normalize", Value::Bool(s.normalize)), ("trim", Value::Bool(s.trim)), ("mono", Value::Bool(s.mono)), ("max_rate", Value::num(s.max_rate))],
+    );
+    std::fs::write(path, rail_assets::value::to_ron(&v)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn sampler_of(s: &rail_assets::texture_import::TextureImport) -> Sampler {
     Sampler { linear: s.filter == rail_assets::texture_import::Filter::Linear, repeat: s.repeat }
 }
 
+/// The texture files of a material (`.rmat`), project-relative; "" = none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaterialTextures {
+    pub albedo: String,
+    pub normal: String,
+    /// glTF's metallic-roughness texture (green: roughness, blue: metallic).
+    pub metal_rough: String,
+    /// Ambient occlusion (red).
+    pub occlusion: String,
+    pub emission: String,
+}
+
+impl MaterialTextures {
+    /// (field name in the file, path) of each slot.
+    pub fn slots(&self) -> [(&'static str, &str); 5] {
+        [("albedo_texture", &self.albedo), ("normal_texture", &self.normal), ("metal_rough_texture", &self.metal_rough), ("occlusion_texture", &self.occlusion), ("emission_texture", &self.emission)]
+    }
+
+    /// The slot named like a file field (see `slots`).
+    pub fn slot_mut(&mut self, field: &str) -> Option<&mut String> {
+        match field {
+            "albedo_texture" => Some(&mut self.albedo),
+            "normal_texture" => Some(&mut self.normal),
+            "metal_rough_texture" => Some(&mut self.metal_rough),
+            "occlusion_texture" => Some(&mut self.occlusion),
+            "emission_texture" => Some(&mut self.emission),
+            _ => None,
+        }
+    }
+}
+
 /// Text form of a material (`.rmat`). Texture paths are relative to the
 /// project folder; an empty path means no texture.
-pub fn material_to_ron(m: &Material, albedo_texture: &str, normal_texture: &str) -> String {
+pub fn material_to_ron(m: &Material, t: &MaterialTextures) -> String {
     let v3 = |v: Vec3| Value::tup(&[v.x, v.y, v.z]);
     rail_assets::to_ron(&Value::st(
         "Material",
         vec![
             ("albedo", v3(m.albedo)),
-            ("albedo_texture", Value::str(albedo_texture)),
+            ("albedo_texture", Value::str(&t.albedo)),
             ("emission", v3(m.emission)),
             ("opacity", Value::num(m.opacity)),
             ("roughness", Value::num(m.roughness)),
             ("metallic", Value::num(m.metallic)),
-            ("normal_texture", Value::str(normal_texture)),
+            ("normal_texture", Value::str(&t.normal)),
             ("uv_scale", Value::tup(&[m.uv_scale.x, m.uv_scale.y])),
+            ("metal_rough_texture", Value::str(&t.metal_rough)),
+            ("occlusion_texture", Value::str(&t.occlusion)),
+            ("emission_texture", Value::str(&t.emission)),
+            ("normal_scale", Value::num(m.normal_scale)),
+            ("occlusion_strength", Value::num(m.occlusion_strength)),
+            ("double_sided", Value::Bool(m.double_sided)),
+            ("wind", Value::num(m.wind)),
         ],
     ))
 }
 
-/// A material file's values and texture paths: (material without texture
-/// handles, albedo texture path, normal texture path).
-pub fn parse_material(src: &str) -> Result<(Material, String, String), String> {
+/// A material file's values (without texture handles) and texture paths.
+/// Fields older files lack get their defaults (they look as before).
+pub fn parse_material(src: &str) -> Result<(Material, MaterialTextures), String> {
     let v = rail_assets::parse_ron(src).map_err(|e| e.to_string())?;
     if v.name() != Some("Material") {
         return Err("a material file must contain Material(..)".into());
     }
     let d = Material::default();
-    let tex = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let tex = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let uv = v.get("uv_scale").and_then(|x| x.floats::<2>()).map(|a| Vec2::new(a[0], a[1])).unwrap_or(d.uv_scale);
     Ok((
         Material {
             albedo: vec3(&v, "albedo", d.albedo)?,
-            albedo_texture: None,
             emission: vec3(&v, "emission", d.emission)?,
             opacity: f(&v, "opacity", d.opacity)?.clamp(0.0, 1.0),
             roughness: f(&v, "roughness", d.roughness)?.clamp(0.0, 1.0),
             metallic: f(&v, "metallic", d.metallic)?.clamp(0.0, 1.0),
-            normal_texture: None,
             uv_scale: uv,
+            normal_scale: f(&v, "normal_scale", d.normal_scale)?.clamp(0.0, 4.0),
+            occlusion_strength: f(&v, "occlusion_strength", d.occlusion_strength)?.clamp(0.0, 1.0),
+            double_sided: v.get("double_sided").and_then(|x| x.as_bool()).unwrap_or(false),
+            wind: f(&v, "wind", d.wind)?.clamp(0.0, 4.0),
+            ..Material::default()
         },
-        tex("albedo_texture"),
-        tex("normal_texture"),
+        MaterialTextures { albedo: tex("albedo_texture"), normal: tex("normal_texture"), metal_rough: tex("metal_rough_texture"), occlusion: tex("occlusion_texture"), emission: tex("emission_texture") },
     ))
 }
 
@@ -276,7 +360,10 @@ impl MeshLibrary {
             let p = desc.items().first().and_then(|v| v.as_str()).ok_or_else(|| format!("{kind} needs a file name"))?;
             Ok(s.base.join(p).to_string_lossy().into_owned())
         };
-        let mesh = match kind {
+        // `tile: 2`: textures repeat every 2 m on every face (box-projected
+        // UVs) instead of stretching once over each face.
+        let tile = f(desc, "tile", 0.0)?;
+        let mut mesh = match kind {
             "Cuboid" => Mesh::cuboid(vec3(desc, "half", Vec3::splat(0.5))?, col(desc.get("color"))?),
             "ColorCube" => Mesh::color_cube(f(desc, "half", 0.5)?),
             "Sphere" => {
@@ -292,12 +379,48 @@ impl MeshLibrary {
             "Obj" => {
                 let p = file(self)?;
                 self.note_file(&p);
-                rail_assets::obj::load(&p)?
+                self.note_file(&rail_assets::model_import::sidecar_path(&p));
+                // `Obj("x.obj", ["a.rmat", ...])`: a material file per MTL
+                // material, as `Gltf`.
+                match desc.items().get(1).filter(|v| matches!(v, Value::List(_))) {
+                    None => rail_assets::obj::load(&p)?,
+                    Some(list) => {
+                        let model = rail_assets::obj::load_model(&p)?;
+                        let paths: Vec<String> = list.items().iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
+                        let mut mesh = model.mesh;
+                        for part in &model.parts {
+                            let path = part.material.and_then(|i| paths.get(i)).filter(|p| !p.is_empty());
+                            let material = match path {
+                                Some(rel) => match self.material(rel) {
+                                    Ok(h) => Some(h),
+                                    Err(_) if self.placeholder_missing => None,
+                                    Err(e) => return Err(e),
+                                },
+                                None => None,
+                            };
+                            mesh.surfaces.push(SubMesh { range: IndexRange { first: part.first, count: part.count }, material });
+                        }
+                        mesh
+                    }
+                }
             }
             "Gltf" => {
                 let p = file(self)?;
                 self.note_file(&p);
-                let model = rail_assets::gltf::load_model(&p)?;
+                self.note_file(&rail_assets::model_import::sidecar_path(&p));
+                let mut model = rail_assets::gltf::load_model(&p)?;
+                // `hero.bonemap` next to `hero.glb`: which bones of other
+                // models' clips move which of this one's.
+                let map_path = std::path::Path::new(&p).with_extension("bonemap");
+                if map_path.is_file() {
+                    let map_file = map_path.to_string_lossy().into_owned();
+                    self.note_file(&map_file);
+                    if let Some(sk) = model.skeleton.as_mut() {
+                        let src = std::fs::read_to_string(&map_path).map_err(|e| format!("{map_file}: {e}"))?;
+                        let pairs = rail_render::anim::parse_bone_map(&src).map_err(|e| format!("{map_file}: {e}"))?;
+                        sk.set_map(&pairs).map_err(|e| format!("{map_file}: {e}"))?;
+                    }
+                }
                 let mut mesh = model.rest_mesh();
                 // `Gltf("x.glb", ["a.rmat", "", ...])`: a material file per
                 // glTF material ("" = none); each part becomes a surface.
@@ -324,6 +447,9 @@ impl MeshLibrary {
             }
             other => return Err(format!("unknown mesh resource type '{other}'")),
         };
+        if matches!(kind, "Cuboid" | "Grid" | "Wedge") {
+            mesh.tile_uvs(tile);
+        }
         Ok(mesh)
     }
 
@@ -605,6 +731,16 @@ impl MeshLibrary {
         &self.textures
     }
 
+    /// Add an image made by the engine (not from a file).
+    pub fn add_texture(&mut self, img: rail_render::Image) -> TextureHandle {
+        Arc::make_mut(&mut self.textures).add(img)
+    }
+
+    /// How a texture is read (smooth or sharp, tiled or clamped).
+    pub fn set_texture_sampler(&mut self, h: TextureHandle, s: rail_render::Sampler) {
+        Arc::make_mut(&mut self.textures).set_sampler(h, s);
+    }
+
     pub fn textures(&self) -> Arc<TextureStore> {
         self.textures.clone()
     }
@@ -660,13 +796,13 @@ impl MeshLibrary {
         let path = self.base.join(rel).to_string_lossy().into_owned();
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         self.note_file(&path);
-        let (mut m, albedo, normal) = parse_material(&src).map_err(|e| format!("{rel}: {e}"))?;
-        if !albedo.is_empty() {
-            m.albedo_texture = Some(self.texture(&albedo).map_err(|e| format!("{rel}: {e}"))?);
-        }
-        if !normal.is_empty() {
-            m.normal_texture = Some(self.texture(&normal).map_err(|e| format!("{rel}: {e}"))?);
-        }
+        let (mut m, t) = parse_material(&src).map_err(|e| format!("{rel}: {e}"))?;
+        let mut load = |p: &str| -> Result<Option<TextureHandle>, String> { if p.is_empty() { Ok(None) } else { self.texture(p).map(Some).map_err(|e| format!("{rel}: {e}")) } };
+        m.albedo_texture = load(&t.albedo)?;
+        m.normal_texture = load(&t.normal)?;
+        m.metal_rough_texture = load(&t.metal_rough)?;
+        m.occlusion_texture = load(&t.occlusion)?;
+        m.emission_texture = load(&t.emission)?;
         Ok(m)
     }
 
@@ -721,7 +857,8 @@ impl MeshLibrary {
             return Ok(i as u32);
         }
         let b = self.read_sound(rel)?;
-        self.sounds.push((rel.to_string(), b, 0));
+        let imp = self.read_sound_import(rel);
+        self.sounds.push((rel.to_string(), b, 0, imp));
         Ok(self.sounds.len() as u32 - 1)
     }
 
@@ -730,14 +867,29 @@ impl MeshLibrary {
         self.sounds.get(h as usize).map(|t| (&t.1, t.2))
     }
 
+    /// A sound's import settings (its `.import` file; the defaults without).
+    pub fn audio_import(&self, h: u32) -> rail_audio::SoundImport {
+        self.sounds.get(h as usize).map(|t| t.3).unwrap_or_default()
+    }
+
+    fn read_sound_import(&mut self, rel: &str) -> rail_audio::SoundImport {
+        let p = self.base.join(sound_import_path(rel)).to_string_lossy().into_owned();
+        self.note_file(&p);
+        read_sound_import(Path::new(&p)).unwrap_or_default()
+    }
+
     pub fn audio_path(&self, h: u32) -> Option<&str> {
         self.sounds.get(h as usize).map(|t| t.0.as_str())
     }
 
     fn reload_sound(&mut self, rel: &str) -> Result<bool, String> {
+        // The sound, or its `.import` settings.
+        let rel = rel.strip_suffix(".import").filter(|r| self.sounds.iter().any(|t| t.0 == *r)).unwrap_or(rel);
         let Some(i) = self.sounds.iter().position(|t| t.0 == rel) else { return Ok(false) };
         let b = self.read_sound(rel)?;
+        let imp = self.read_sound_import(rel);
         self.sounds[i].1 = b;
+        self.sounds[i].3 = imp;
         self.sounds[i].2 += 1;
         Ok(true)
     }
@@ -776,7 +928,10 @@ impl MeshLibrary {
         for i in 0..self.meshes.len() {
             let Some(desc) = self.meshes[i].2.clone() else { continue };
             let p = desc.items().first().and_then(|v| v.as_str()).map(|p| self.base.join(p).to_string_lossy().into_owned());
-            if p.as_deref() == Some(path) {
+            // A model's `.bonemap` or `.import` changed: build it again too.
+            let map = p.as_ref().filter(|_| desc.name() == Some("Gltf")).map(|p| Path::new(p).with_extension("bonemap").to_string_lossy().into_owned());
+            let import = p.as_ref().filter(|_| matches!(desc.name(), Some("Gltf" | "Obj"))).map(|p| rail_assets::model_import::sidecar_path(p));
+            if p.as_deref() == Some(path) || map.as_deref() == Some(path) || import.as_deref() == Some(path) {
                 let m = self.build(&desc)?;
                 let h = self.meshes[i].1;
                 self.take_model(h);
@@ -912,6 +1067,44 @@ impl SceneResources for Binder<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sound_import_settings_are_read_written_and_reloaded() {
+        let dir = std::env::temp_dir().join(format!("rail-sound-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A tiny WAV: 8 frames of 16-bit mono.
+        let mut wav = Vec::new();
+        let data: Vec<u8> = (0..8i16).flat_map(|i| (i * 1000).to_le_bytes()).collect();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0]);
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&[2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(dir.join("a.wav"), &wav).unwrap();
+        let mut lib = MeshLibrary::new(&dir);
+        let mut store = MeshStore::new();
+        let h = lib.audio("a.wav").unwrap();
+        assert!(lib.audio_import(h).is_default());
+        let s = rail_audio::SoundImport { gain_db: -3.0, mono: true, ..Default::default() };
+        let p = dir.join(sound_import_path("a.wav"));
+        write_sound_import(&p, &s).unwrap();
+        assert_eq!(read_sound_import(&p), Some(s));
+        let v0 = lib.audio_data(h).unwrap().1;
+        assert!(lib.reload_file(&mut store, &p.to_string_lossy()).unwrap() >= 1);
+        assert_eq!(lib.audio_import(h), s);
+        assert!(lib.audio_data(h).unwrap().1 > v0, "sources decode it again");
+        write_sound_import(&p, &Default::default()).unwrap();
+        assert!(!p.exists(), "the defaults: no file");
+        assert!(parse_sound_import("Other()").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::serialize::SceneDoc;
     use crate::tree::{NodeKind, SceneTree};
@@ -921,8 +1114,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rail-lib-mat-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("textures")).unwrap();
         rail_assets::png::write(&dir.join("textures/a.png").to_string_lossy(), &[0xff00_00ff; 4], 2, 2).unwrap();
-        let mut m = Material { albedo: Vec3::new(1.0, 0.5, 0.25), roughness: 0.3, ..Material::default() };
-        std::fs::write(dir.join("wood.rmat"), material_to_ron(&m, "textures/a.png", "")).unwrap();
+        let mut m = Material { albedo: Vec3::new(1.0, 0.5, 0.25), roughness: 0.3, double_sided: true, wind: 0.25, ..Material::default() };
+        std::fs::write(dir.join("wood.rmat"), material_to_ron(&m, &MaterialTextures { albedo: "textures/a.png".into(), ..Default::default() })).unwrap();
         let src = r#"Scene(name: "t", resources: {"box": Cuboid()}, nodes: [(name: "r"),
             (name: "a", kind: MeshInstance(mesh: "box", material: "wood.rmat")), (name: "b", kind: MeshInstance(mesh: "box", material: "wood.rmat"))])"#;
         let mut lib = MeshLibrary::new(&dir);
@@ -933,6 +1126,7 @@ mod tests {
         let mat = *lib.materials().get(mh).unwrap();
         assert_eq!(mat.albedo, Vec3::new(1.0, 0.5, 0.25));
         assert!((mat.roughness - 0.3).abs() < 1e-6);
+        assert!(mat.double_sided && mat.wind == 0.25 && mat.surface().double_sided && mat.surface().wind == 0.25);
         let tex = mat.albedo_texture.unwrap();
         assert_eq!(lib.textures().get(tex).unwrap().w, 2);
         assert_eq!(lib.texture_path(tex), Some("textures/a.png"));
@@ -944,7 +1138,7 @@ mod tests {
         assert!(text.contains("material: \"wood.rmat\""), "{text}");
         // The file changes: the same handle gets the new values.
         m.opacity = 0.5;
-        std::fs::write(dir.join("wood.rmat"), material_to_ron(&m, "textures/a.png", "")).unwrap();
+        std::fs::write(dir.join("wood.rmat"), material_to_ron(&m, &MaterialTextures { albedo: "textures/a.png".into(), ..Default::default() })).unwrap();
         lib.reload_file(&mut store, &dir.join("wood.rmat").to_string_lossy()).unwrap();
         assert_eq!(lib.materials().get(mh).unwrap().opacity, 0.5);
         // Import settings: sampler and size, reloaded when the .import file changes.
@@ -1011,7 +1205,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("m")).unwrap();
         std::fs::write(dir.join("m/two.gltf"), TWO_MATERIALS_GLTF).unwrap();
         let red = Material { albedo: Vec3::new(1.0, 0.0, 0.0), ..Material::default() };
-        std::fs::write(dir.join("m/red.rmat"), material_to_ron(&red, "", "")).unwrap();
+        std::fs::write(dir.join("m/red.rmat"), material_to_ron(&red, &MaterialTextures::default())).unwrap();
         let src = r#"Scene(name: "t", resources: {"plain": Gltf("m/two.gltf"), "dressed": Gltf("m/two.gltf", ["m/red.rmat", ""])}, nodes: [(name: "r"),
             (name: "a", kind: MeshInstance(mesh: "plain")), (name: "b", kind: MeshInstance(mesh: "dressed"))])"#;
         let mut lib = MeshLibrary::new(&dir);

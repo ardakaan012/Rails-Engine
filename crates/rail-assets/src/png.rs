@@ -46,6 +46,27 @@ pub fn encode(buf: &[u32], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Encode a `0xAARRGGBB` buffer as RGBA PNG bytes (alpha kept).
+pub fn encode_rgba(buf: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0);
+        for &p in &buf[y * w..(y + 1) * w] {
+            raw.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
+        }
+    }
+    let z = zlib_stored(&raw);
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 /// Wrap bytes in a zlib stream made of stored (uncompressed) blocks.
 pub(crate) fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     let mut z = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);

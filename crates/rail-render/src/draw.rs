@@ -191,6 +191,10 @@ pub struct FrameDesc {
     pub sky: Option<crate::env::SkyDesc>,
     /// Tone mapping, sky ambient, soft shadows, SSAO, bloom, FXAA.
     pub look: crate::env::Look,
+    /// Omni and spot lights.
+    pub local_lights: crate::env::LocalLights,
+    /// Seconds of game time (wind sways with it).
+    pub time: f32,
 }
 
 impl Default for FrameDesc {
@@ -208,6 +212,8 @@ impl Default for FrameDesc {
             shadow: None,
             sky: None,
             look: crate::env::Look::CLASSIC,
+            local_lights: crate::env::LocalLights::default(),
+            time: 0.0,
         }
     }
 }

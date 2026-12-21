@@ -6,7 +6,7 @@ use crate::scene::EditScene;
 use rail_math::{Mat4, Vec3, Vec4};
 use rail_raster::{replay, FrameParams, Framebuffer, Renderer, RendererConfig};
 use rail_render::DrawList;
-use rail_scene::{collect_draws_meshes, scene_sun, NodeId, NodeKind, Shape};
+use rail_scene::{scene_sun, NodeId, NodeKind, Shape};
 
 /// Godot-style editor camera: orbits around a target point.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +254,8 @@ pub struct SceneView {
     /// Draw on the GPU (the game's look: soft shadows, SSAO, bloom, ...)
     /// when the editor gives one; the software renderer otherwise.
     pub gpu: Option<Box<dyn rail_render::RenderBackend>>,
+    /// When the view was made: wind sways with the time since.
+    started: std::time::Instant,
 }
 
 impl Default for SceneView {
@@ -267,7 +269,7 @@ pub const BACKGROUND: u32 = 0x0016171a;
 
 impl SceneView {
     pub fn new() -> SceneView {
-        SceneView { fb: Framebuffer::new(64, 64, 1), r: Renderer::new(RendererConfig::default()), list: DrawList::with_capacity(4096), xmap: Vec::new(), pixels: Vec::new(), width: 0, height: 0, background: BACKGROUND, gpu: None }
+        SceneView { fb: Framebuffer::new(64, 64, 1), r: Renderer::new(RendererConfig::default()), list: DrawList::with_capacity(4096), xmap: Vec::new(), pixels: Vec::new(), width: 0, height: 0, background: BACKGROUND, gpu: None, started: std::time::Instant::now() }
     }
 
     /// Render `scene` as seen from `view`/`proj` into `pixels` (w×h).
@@ -279,19 +281,36 @@ impl SceneView {
         }
         self.fb.set_size(w, h);
         self.apply_lights(scene);
+        rail_scene::scene_local_lights(&scene.tree, view.inverse().transform_point(Vec3::ZERO), &mut self.r.local_lights);
         let mut params = FrameParams { width: w, height: h, clear_color: self.background, fog_start: 400.0, fog_end: 2000.0, ..Default::default() };
         params.sky = scene_sky(scene, view, proj);
         // The scene's look, as far as the software renderer draws it:
         // the filmic tone curve and ambient light from the sky.
         let look = rail_scene::scene_look(&scene.tree);
-        params.tone = look.filmic.then(|| rail_raster::ToneCurve::filmic(look.exposure));
+        params.tone = rail_raster::ToneCurve::for_look(&look);
+        params.height_fog = look.fog;
+        params.wind = look.wind;
+        params.time = self.started.elapsed().as_secs_f32();
         self.r.sky_ambient = scene_sky_ambient(scene).and_then(|desc| rail_raster::sky_ambient_for(Some(&desc), &look));
         self.r.begin_frame(view, proj, params);
         self.list.clear();
-        collect_draws_meshes(&scene.tree, &scene.meshes, Some(scene.lib.materials()), &mut self.list);
+        self.list.ensure_capacity(4096 + rail_scene::multimesh_draws(&scene.tree));
+        rail_scene::collect_draws_meshes_lit(&scene.tree, &scene.meshes, Some(scene.lib.materials()), scene.shown_lightmaps(), &mut self.list);
         if !scene.particles.is_empty() {
             self.list.ensure_capacity(4096 + scene.particles.capacity());
             scene.particles.collect(&scene.tree, view, scene.particle_look, &mut self.list);
+        }
+        if let Some((card, atlas)) = scene.cards {
+            let font = rail_ui::SdfFont::builtin();
+            let glyph = |c: char| font.card_glyph(c);
+            let cf = atlas.map(|t| rail_scene::CardFont { texture: t, em: font.em, ascent: font.ascent, line_height: font.line_height, glyph: &glyph });
+            let n: usize = scene.tree.iter().map(|(id, n)| match n.kind {
+                NodeKind::Label3D { .. } => scene.tree.text(id).chars().count(),
+                NodeKind::Sprite3D { .. } | NodeKind::Decal { .. } => 1,
+                _ => 0,
+            }).sum();
+            self.list.ensure_capacity(self.list.len() + n + 64);
+            rail_scene::collect_cards(&scene.tree, scene.lib.texture_store(), view, card, cf.as_ref(), &mut self.list);
         }
         self.width = w;
         self.height = h;
@@ -335,6 +354,8 @@ impl SceneView {
             shadow: self.r.shadow,
             sky,
             look,
+            local_lights: self.r.local_lights,
+            time: self.started.elapsed().as_secs_f32(),
         };
         g.set_textures(Some(scene.lib.textures()));
         if g.size() != (w, h) {

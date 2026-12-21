@@ -93,3 +93,54 @@ naming the file instead, so a broken scene never ships quietly.
 `spawn_scene("res://parts/door.rscn")` adds a scene at run time (not linked:
 the game has no editor). Scenes spawned this way may themselves contain
 instances.
+
+## Paths (Path3D, PathFollow3D)
+
+A **Path3D** is a smooth line through points: a rail track, a patrol
+route, a camera move. Its points are listed in the Inspector (x, y, z
+in the node's own space; **+** adds a point after one, the bin removes
+it). The line goes through every point in order; **Closed** joins the
+last point back to the first. The 3D view draws the line, and the
+points get numbers when the path is selected.
+
+In the 3D view, with the path selected: drag a point to move it along
+the ground (hold **Shift** to move it up and down instead; snapping puts
+it on 10 cm steps); **Ctrl+click** adds a point there (between the two
+points it is near, else after the last, at the last point's height);
+**Ctrl+Shift+click** on a point removes it. Each change is one undo step.
+
+A **PathFollow3D** under a Path3D sits **Progress** meters along it. Put
+what should move (a mesh, a camera, a whole scene) under the
+PathFollow3D. **Loop** starts again from the start after the end;
+**Rotate** turns it so -Z points along the path. In the editor it moves
+as you change Progress (or the Ratio slider), so you can see where it
+will be.
+
+In the file the points are the Path3D's text, one `x y z` per line:
+
+```
+(name: "route", kind: Path3D(closed: true), text: "0 0 0\n10 0 0\n10 0 10"),
+(name: "cart", parent: "route", kind: PathFollow3D(progress: 2.5)),
+```
+
+Scripts: `$route/cart.progress += 3.0 * delta`. See RAIL_SCRIPT_V2.md
+for the rest.
+
+## Many copies (MultiMeshInstance3D)
+
+For grass, trees and rocks: add a **MultiMeshInstance3D** and put one or
+more MeshInstance3D nodes under it. Each child is drawn **Count** times,
+scattered in a box around the node (**Area** is the half size: 10, 0, 10
+means 20 × 20 m on the node's ground). **Scale Min/Max** vary the size,
+**Random Turn** turns each copy round Y, and **Seed** picks other places
+(the same seed always gives the same places). The child itself is the
+template: its own position and rotation are applied to every copy, and it
+is not drawn where it stands. Several children (a tree and its leaves)
+stay together.
+
+On the GPU the copies of each part of the template are drawn together
+(instancing: one draw call for all of them), so thousands of copies are
+cheap to draw; the software renderer draws them one by one.
+
+Limits: at most 20000 copies per node; copies have no collision. Use a
+mesh LOD with a cull distance for far copies.

@@ -99,6 +99,60 @@ st.write_val("user://best.ron", &Val::Float(best.max(12.5)))?;
 st.write_text("user://log.txt", "any text")?;
 ```
 
+## Bones of a skinned model
+
+A plugin that needs where a character's bones are (hit zones that follow
+the animation, say) watches the skinned MeshInstance3D once:
+
+```rust
+fn ready(&mut self, ctx: &mut ScriptCtx) -> Result<(), String> {
+    let model = ctx.tree.get_node(ctx.node, "../Model").ok_or("no Model")?;
+    ctx.bus.bones.watch(model);
+    self.model = Some(model);
+    Ok(())
+}
+
+fn physics(&mut self, ctx: &mut ScriptCtx, _dt: f32) -> Result<(), String> {
+    let Some(model) = self.model else { return Ok(()) };
+    let Some(head) = ctx.bus.bones.index(model, "head") else { return Ok(()) };
+    if let Some(pose) = ctx.bus.bone_pose(model) {
+        let p = pose[head as usize].transform_point(Vec3::ZERO); // world space
+    }
+    Ok(())
+}
+```
+
+`bone_pose` gives every bone's world matrix by index, as the last frame
+left it (after animation, IK and a running Ragdoll3D), so it is one frame
+behind the frame's scripts. Indices and names (`bones.index`,
+`bones.names`) are there from the first pose on. Nothing is allocated
+once the first pose is in, and models no plugin watches cost nothing;
+`bones.unwatch(model)` stops it.
+
+To scale (or hide, with 0) a bone by index without a name:
+`ctx.bus.requests.push(Request::BoneScaleIndex(model, bone, Vec3::ZERO))`
+(`rail_script::v2::api::Request`), the same as `set_bone_scale` in Rail
+Script: the bone and everything below it shrink to its joint.
+
+### Splitting a part off a skinned model
+
+```rust
+ctx.bus.requests.push(Request::DetachBonePart {
+    mesh: model, bone, impulse: Vec3::new(0.0, 2.0, -6.0), mass: 4.0, layer: 1, mask: 1,
+});
+```
+
+The triangles that `bone` and the bones below it move (all three corners
+mostly weighted to them) become a new RigidBody at the scene's top: the
+part as it is posed at that moment, with a box shape around it, the
+model's materials, the given mass and layers, pushed by `impulse`
+(kg·m/s). On the model the bone is hidden (scaled to 0), so the rest
+closes at that joint. The model node gets the signal
+`part_detached(body, bone)`, and `ctx.bus.detached` lists `(model, bone,
+body)` for one frame. A part with no whole triangle gives an error and
+changes nothing. To cover the joint, put a mesh under a BoneAttachment3D
+there and make it visible.
+
 ## Play and Export
 
 - **Play**: with `native/` in the project, the editor first runs

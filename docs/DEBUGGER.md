@@ -1,9 +1,20 @@
 # Script debugger
 
 Stop a Rail Script while the game runs, look at its variables and go on
-line by line. It works for the game in the **Game tab** (Play with *Play in
-the Game tab* on, the default), which runs inside the editor; a game in its
-own window is not debugged.
+line by line. It works everywhere a game runs:
+
+- in the **Game tab** (inside the editor);
+- in **its own window** (Play with *Play in the Game tab* off): the editor
+  starts the game with `--debug 127.0.0.1:PORT` and it connects by itself;
+- in an **exported game**: start it with that option, e.g.
+  `MyGame.exe --debug 127.0.0.1:6007` (or set `RAIL_DEBUG=127.0.0.1:6007`).
+  The Debugger tab shows the exact option (with a Copy button) and
+  "● Connected: …" when a game is connected.
+
+The editor listens on port 6007 (or the next free one) on this computer
+only. Scripts are matched by their path in the project (`scripts/a.rail`),
+so an exported game must come from the same project files. If the editor
+closes, the game drops its breakpoints and runs on.
 
 ## Breakpoints
 

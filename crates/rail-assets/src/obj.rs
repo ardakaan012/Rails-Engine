@@ -1,8 +1,113 @@
 //! Wavefront OBJ importer → `Mesh` (vertex colors from `v x y z r g b`
-//! extension or the material's `Kd`; normals from `vn` or flat).
+//! extension or the material's `Kd`; normals from `vn` or flat). With
+//! `load_model` also the parts per material and what MTL says of each
+//! material (textures, emission, roughness, metallic, opacity).
 
 use rail_math::{Vec2, Vec3};
 use rail_render::{Mesh, Vertex};
+
+/// What an MTL file says of one material. Texture paths are as written
+/// (relative to the MTL file), options before them dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjMaterial {
+    pub name: String,
+    /// `Kd` (also baked into the vertex colors).
+    pub diffuse: Vec3,
+    /// `Ke`.
+    pub emission: Vec3,
+    /// `d`, or 1 - `Tr`.
+    pub opacity: f32,
+    /// `Pr`, or from `Ns` (shininess 0..1000 → rough..smooth).
+    pub roughness: f32,
+    /// `Pm`.
+    pub metallic: f32,
+    /// `map_Kd`.
+    pub diffuse_map: String,
+    /// `norm`, `map_Bump` or `bump` (taken as a normal map).
+    pub normal_map: String,
+    /// `map_Ke`.
+    pub emission_map: String,
+    /// `map_Pr` / `map_Pm`: kept for information (the engine wants them
+    /// packed as glTF's metallic-roughness texture).
+    pub roughness_map: String,
+    pub metallic_map: String,
+}
+
+impl Default for ObjMaterial {
+    fn default() -> Self {
+        ObjMaterial {
+            name: String::new(),
+            diffuse: Vec3::ONE,
+            emission: Vec3::ZERO,
+            opacity: 1.0,
+            roughness: 1.0,
+            metallic: 0.0,
+            diffuse_map: String::new(),
+            normal_map: String::new(),
+            emission_map: String::new(),
+            roughness_map: String::new(),
+            metallic_map: String::new(),
+        }
+    }
+}
+
+/// Parse an MTL file fully (see `ObjMaterial`).
+pub fn read_mtl(src: &str) -> Vec<ObjMaterial> {
+    let mut out: Vec<ObjMaterial> = Vec::new();
+    // The texture file: what follows the options (`-bm 1`, `-s 1 1 1`,
+    // `-clamp on`); it may have spaces.
+    let file = |rest: &[&str]| {
+        let mut i = 0;
+        while i < rest.len() && rest[i].starts_with('-') && rest[i].len() > 1 {
+            i += 1;
+            while i < rest.len() && (rest[i].parse::<f32>().is_ok() || rest[i] == "on" || rest[i] == "off") {
+                i += 1;
+            }
+        }
+        rest[i.min(rest.len())..].join(" ").replace('\\', "/")
+    };
+    for line in src.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some((&key, rest)) = words.split_first() else { continue };
+        if key == "newmtl" {
+            out.push(ObjMaterial { name: rest.join(" "), ..ObjMaterial::default() });
+            continue;
+        }
+        let Some(m) = out.last_mut() else { continue };
+        let nums: Vec<f32> = rest.iter().filter_map(|t| t.parse().ok()).collect();
+        let v3 = || (nums.len() >= 3).then(|| Vec3::new(nums[0], nums[1], nums[2]));
+        match key {
+            "Kd" => m.diffuse = v3().unwrap_or(m.diffuse),
+            "Ke" => m.emission = v3().unwrap_or(m.emission),
+            "d" => m.opacity = nums.first().copied().unwrap_or(1.0).clamp(0.0, 1.0),
+            "Tr" => m.opacity = (1.0 - nums.first().copied().unwrap_or(0.0)).clamp(0.0, 1.0),
+            "Ns" => {
+                if let Some(&ns) = nums.first() {
+                    m.roughness = (2.0 / (ns.max(0.0) + 2.0)).sqrt().clamp(0.0, 1.0);
+                }
+            }
+            "Pr" => m.roughness = nums.first().copied().unwrap_or(1.0).clamp(0.0, 1.0),
+            "Pm" => m.metallic = nums.first().copied().unwrap_or(0.0).clamp(0.0, 1.0),
+            "map_Kd" => m.diffuse_map = file(rest),
+            "norm" | "map_Bump" | "map_bump" | "bump" => m.normal_map = file(rest),
+            "map_Ke" => m.emission_map = file(rest),
+            "map_Pr" => m.roughness_map = file(rest),
+            "map_Pm" => m.metallic_map = file(rest),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// An OBJ file with its materials: the mesh, the triangles of each
+/// material (`ModelPart::material` indexes `materials`) and the materials.
+#[derive(Clone, Debug)]
+pub struct ObjModel {
+    pub mesh: Mesh,
+    pub parts: Vec<crate::gltf::ModelPart>,
+    pub materials: Vec<ObjMaterial>,
+}
 
 /// Parse an MTL file: material name → diffuse color.
 pub fn parse_mtl(src: &str) -> Vec<(String, Vec3)> {
@@ -25,6 +130,14 @@ pub fn parse_mtl(src: &str) -> Vec<(String, Vec3)> {
 
 /// Parse OBJ text. `materials` comes from `parse_mtl` (may be empty).
 pub fn parse(src: &str, materials: &[(String, Vec3)]) -> Result<Mesh, String> {
+    parse_parts(src, materials).map(|(m, _)| m)
+}
+
+/// `parse`, and the triangles of each `usemtl` (material index into
+/// `materials`, None for a name it does not have).
+pub fn parse_parts(src: &str, materials: &[(String, Vec3)]) -> Result<(Mesh, Vec<crate::gltf::ModelPart>), String> {
+    let mut parts: Vec<crate::gltf::ModelPart> = Vec::new();
+    let mut current: Option<usize> = None;
     let mut pos: Vec<Vec3> = Vec::new();
     let mut col: Vec<Option<Vec3>> = Vec::new();
     let mut nrm: Vec<Vec3> = Vec::new();
@@ -59,7 +172,8 @@ pub fn parse(src: &str, materials: &[(String, Vec3)]) -> Result<Mesh, String> {
             }
             Some("usemtl") => {
                 let name = it.collect::<Vec<_>>().join(" ");
-                mat = materials.iter().find(|(n, _)| *n == name).map(|m| m.1).unwrap_or(Vec3::ONE);
+                current = materials.iter().position(|(n, _)| *n == name);
+                mat = current.map(|i| materials[i].1).unwrap_or(Vec3::ONE);
             }
             Some("f") => {
                 corners.clear();
@@ -101,6 +215,10 @@ pub fn parse(src: &str, materials: &[(String, Vec3)]) -> Result<Mesh, String> {
                         });
                     }
                     mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                    match parts.last_mut() {
+                        Some(p) if p.material == current && p.first + p.count == base => p.count += 3,
+                        _ => parts.push(crate::gltf::ModelPart { first: base, count: 3, material: current }),
+                    }
                 }
             }
             _ => {}
@@ -109,7 +227,7 @@ pub fn parse(src: &str, materials: &[(String, Vec3)]) -> Result<Mesh, String> {
     if mesh.indices.is_empty() {
         return Err("obj: no faces".into());
     }
-    Ok(mesh.finish())
+    Ok((mesh.finish(), parts))
 }
 
 /// Load an OBJ file; a `mtllib` next to it is read if present.
@@ -122,7 +240,26 @@ pub fn load(path: &str) -> Result<Mesh, String> {
             mats = parse_mtl(&m);
         }
     }
-    parse(&src, &mats).map_err(|e| format!("{path}: {e}"))
+    let mut mesh = parse(&src, &mats).map_err(|e| format!("{path}: {e}"))?;
+    // Size and up axis from `<model>.import`, if there is one.
+    crate::model_import::ModelImport::read(path)?.apply_mesh(&mut mesh);
+    Ok(mesh)
+}
+
+/// Load an OBJ file with its MTL materials (see `ObjModel`).
+pub fn load_model(path: &str) -> Result<ObjModel, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut materials = Vec::new();
+    if let Some(lib) = src.lines().find_map(|l| l.trim().strip_prefix("mtllib ")) {
+        let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+        if let Ok(m) = std::fs::read_to_string(dir.join(lib.trim())) {
+            materials = read_mtl(&m);
+        }
+    }
+    let colors: Vec<(String, Vec3)> = materials.iter().map(|m| (m.name.clone(), m.diffuse)).collect();
+    let (mut mesh, parts) = parse_parts(&src, &colors).map_err(|e| format!("{path}: {e}"))?;
+    crate::model_import::ModelImport::read(path)?.apply_mesh(&mut mesh);
+    Ok(ObjModel { mesh, parts, materials })
 }
 
 #[cfg(test)]
@@ -150,6 +287,19 @@ mod tests {
         assert!(parse("v 0 0 0\nf 1 2 3\n", &[]).is_err());
         assert!(parse("v 0 0\n", &[]).is_err());
         assert!(parse("", &[]).is_err());
+    }
+
+    #[test]
+    fn mtl_textures_and_values_and_parts() {
+        let mtl = read_mtl("newmtl wall\nKd 0.5 0.5 0.5\nNs 0\nmap_Kd tex/wall.png\nmap_Bump -bm 0.5 tex/wall_n.png\nnewmtl lamp\nKe 1 0.8 0.2\nd 0.5\nPr 0.25\nPm 1\nmap_Ke glow.png\n");
+        assert_eq!(mtl.len(), 2);
+        assert_eq!((mtl[0].diffuse_map.as_str(), mtl[0].normal_map.as_str(), mtl[0].roughness), ("tex/wall.png", "tex/wall_n.png", 1.0));
+        assert_eq!((mtl[1].emission, mtl[1].opacity, mtl[1].roughness, mtl[1].metallic, mtl[1].emission_map.as_str()), (Vec3::new(1.0, 0.8, 0.2), 0.5, 0.25, 1.0, "glow.png"));
+        let colors: Vec<(String, Vec3)> = mtl.iter().map(|m| (m.name.clone(), m.diffuse)).collect();
+        let src = "v 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nusemtl wall\nf 1 2 3 4\nusemtl lamp\nf 1 3 4\nusemtl nothing\nf 1 2 3\n";
+        let (m, parts) = parse_parts(src, &colors).unwrap();
+        assert_eq!(m.tri_count(), 4);
+        assert_eq!(parts.iter().map(|p| (p.first, p.count, p.material)).collect::<Vec<_>>(), vec![(0, 6, Some(0)), (6, 3, Some(1)), (9, 3, None)]);
     }
 
     #[test]

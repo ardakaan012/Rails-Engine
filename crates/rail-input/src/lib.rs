@@ -42,6 +42,24 @@ pub enum Key {
     Y,
     Z,
     N,
+    T,
+    // The other letters and digits.
+    B,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    O,
+    P,
+    U,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    Num0,
     Backspace,
     Delete,
     Home,
@@ -49,13 +67,37 @@ pub enum Key {
     Alt,
     MouseLeft,
     MouseRight,
+    // Gamepad (Xbox names; other pads map to the same places).
+    PadA,
+    PadB,
+    PadX,
+    PadY,
+    PadLB,
+    PadRB,
+    PadLT,
+    PadRT,
+    PadBack,
+    PadStart,
+    PadL3,
+    PadR3,
+    PadUp,
+    PadDown,
+    PadLeft,
+    PadRight,
+    /// The left stick pushed past half way (so actions can use it).
+    PadStickUp,
+    PadStickDown,
+    PadStickLeft,
+    PadStickRight,
 }
 
 impl Key {
     /// Every key, for key pickers in tools.
-    pub const ALL: [Key; 42] = [
-        Key::W, Key::A, Key::S, Key::D, Key::Q, Key::E, Key::R, Key::F, Key::G, Key::C, Key::V, Key::X, Key::Y, Key::Z, Key::N, Key::Space, Key::Shift, Key::Ctrl, Key::Alt, Key::Tab, Key::Escape, Key::Enter,
-        Key::Backspace, Key::Delete, Key::Home, Key::End, Key::Up, Key::Down, Key::Left, Key::Right, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F12, Key::MouseLeft, Key::MouseRight,
+    pub const ALL: [Key; 79] = [
+        Key::W, Key::A, Key::S, Key::D, Key::Q, Key::E, Key::R, Key::F, Key::G, Key::C, Key::V, Key::X, Key::Y, Key::Z, Key::N, Key::T, Key::B, Key::H, Key::I, Key::J, Key::K, Key::L, Key::M, Key::O, Key::P, Key::U, Key::Space, Key::Shift, Key::Ctrl, Key::Alt, Key::Tab, Key::Escape, Key::Enter,
+        Key::Backspace, Key::Delete, Key::Home, Key::End, Key::Up, Key::Down, Key::Left, Key::Right, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F12, Key::MouseLeft, Key::MouseRight,
+        Key::PadA, Key::PadB, Key::PadX, Key::PadY, Key::PadLB, Key::PadRB, Key::PadLT, Key::PadRT, Key::PadBack, Key::PadStart, Key::PadL3, Key::PadR3, Key::PadUp, Key::PadDown, Key::PadLeft, Key::PadRight,
+        Key::PadStickUp, Key::PadStickDown, Key::PadStickLeft, Key::PadStickRight,
     ];
 
     /// Name used in project files ("Space", "W", "MouseLeft").
@@ -68,8 +110,8 @@ impl Key {
     }
 }
 
-pub const KEY_COUNT: usize = Key::MouseRight as usize + 1;
-const _: () = assert!(KEY_COUNT <= 64, "keys are stored in a u64");
+pub const KEY_COUNT: usize = Key::PadStickRight as usize + 1;
+const _: () = assert!(KEY_COUNT <= 128, "keys are stored in a u128");
 
 /// Characters of text input kept per frame.
 pub const TEXT_MAX: usize = 16;
@@ -77,7 +119,7 @@ pub const TEXT_MAX: usize = 16;
 /// Raw per-frame device state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawInput {
-    keys: u64,
+    keys: u128,
     /// Text typed this frame (printable characters, keyboard-layout aware).
     text: [char; TEXT_MAX],
     text_len: u8,
@@ -91,12 +133,27 @@ pub struct RawInput {
     /// Mouse wheel this frame, in notches (+ = away from the user).
     pub wheel: f32,
     pub quit: bool,
+    /// The first gamepad's sticks and triggers: left x, left y, right x,
+    /// right y (-1..1, y down = +), left trigger, right trigger (0..1).
+    pub pad_axes: [f32; 6],
+    /// A gamepad is connected.
+    pub pad_connected: bool,
+}
+
+/// Gamepad axes in `RawInput::pad_axes`.
+pub mod pad_axis {
+    pub const LEFT_X: usize = 0;
+    pub const LEFT_Y: usize = 1;
+    pub const RIGHT_X: usize = 2;
+    pub const RIGHT_Y: usize = 3;
+    pub const TRIGGER_LEFT: usize = 4;
+    pub const TRIGGER_RIGHT: usize = 5;
 }
 
 impl RawInput {
     #[inline]
     pub fn set(&mut self, k: Key, down: bool) {
-        let bit = 1u64 << k as u8;
+        let bit = 1u128 << k as u8;
         if down {
             self.keys |= bit;
         } else {
@@ -105,7 +162,7 @@ impl RawInput {
     }
     #[inline]
     pub fn is_down(&self, k: Key) -> bool {
-        self.keys & (1u64 << k as u8) != 0
+        self.keys & (1u128 << k as u8) != 0
     }
     pub fn clear_keys(&mut self) {
         self.keys = 0;
@@ -285,6 +342,9 @@ pub struct ActionState {
     pub mouse_dy: f32,
     /// Mouse wheel this frame, in notches (+ = away from the user).
     pub wheel: f32,
+    /// The gamepad's sticks and triggers (see `pad_axis`).
+    pub pad_axes: [f32; 6],
+    pub pad_connected: bool,
 }
 
 impl ActionState {
@@ -303,6 +363,8 @@ impl ActionState {
         self.mouse_dx = raw.mouse_dx;
         self.mouse_dy = raw.mouse_dy;
         self.wheel = raw.wheel;
+        self.pad_axes = raw.pad_axes;
+        self.pad_connected = raw.pad_connected;
     }
 
     #[inline]
@@ -361,6 +423,15 @@ mod tests {
     }
 
     #[test]
+    fn every_key_has_a_name_that_reads_back() {
+        for k in Key::ALL {
+            assert_eq!(Key::from_name(&k.name()), Some(k));
+        }
+        assert_eq!(Key::from_name("t"), Some(Key::T));
+        assert_eq!(Key::ALL.len(), KEY_COUNT, "every key is in ALL");
+    }
+
+    #[test]
     fn games_register_their_own_actions() {
         let mut map = InputMap::default_pc();
         let fire = map.register("fire");
@@ -374,5 +445,29 @@ mod tests {
         st.update(&map, &raw);
         assert!(st.pressed(fire));
         assert!(!st.held(Action::JUMP));
+    }
+}
+
+#[cfg(test)]
+mod pad_tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_keys_have_names_and_drive_actions() {
+        assert_eq!(Key::from_name("PadA"), Some(Key::PadA));
+        assert_eq!(Key::from_name("padstickleft"), Some(Key::PadStickLeft));
+        assert_eq!(Key::ALL.len(), KEY_COUNT);
+        let mut map = InputMap::default_pc();
+        let jump = map.register("pad_jump");
+        map.bind(jump, Key::PadA);
+        let mut raw = RawInput::default();
+        raw.set(Key::PadA, true);
+        raw.pad_axes[pad_axis::LEFT_X] = -0.8;
+        raw.pad_connected = true;
+        let mut st = ActionState::default();
+        st.update(&map, &raw);
+        assert!(st.pressed(jump));
+        assert_eq!(st.pad_axes[pad_axis::LEFT_X], -0.8);
+        assert!(st.pad_connected);
     }
 }

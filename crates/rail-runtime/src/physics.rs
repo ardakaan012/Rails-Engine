@@ -11,7 +11,7 @@
 use rail_math::{Mat4, Quat, Vec3};
 use rail_math::Vec2;
 use rail_physics::geom::Geom;
-use rail_physics::rigid::{BodyDesc as RigidDesc, BodyId as RigidId, BodyShape, BodyType, DistanceJoint, RigidWorld};
+use rail_physics::rigid::{BodyDesc as RigidDesc, BodyId as RigidId, BodyShape, BodyType, DistanceJoint, HingeJoint, RigidWorld, SliderJoint};
 use rail_physics::trimesh::TriMesh;
 use rail_physics2d::{BodyDesc, BodyId, BodyKind, DistanceJoint2D, Shape2D, World2D};
 use rail_render::MeshStore;
@@ -222,12 +222,28 @@ impl ScenePhysics {
             let a = tree.get(id).and_then(|n| n.parent());
             let b = if other.as_str().is_empty() { None } else { tree.get_node(id, other.as_str()) };
             let pin = tree.global(id).map(|g| g.transform_point(Vec3::ZERO)).unwrap_or(Vec3::ZERO);
+            let axis = |v: Vec3| tree.global(id).map(|g| g.transform_vector(v).normalize_or_zero()).unwrap_or(v);
             if flat {
                 self.add_joint_2d(tree, a, b, pin, joint, min, max);
+            } else if matches!(joint, JointType::Hinge | JointType::Slider) {
+                self.add_axis_joint(a, b, pin, joint, axis(Vec3::new(0.0, 0.0, 1.0)), axis(Vec3::X), min, max);
             } else {
                 self.add_joint_3d(a, b, pin, joint, min, max);
             }
         }
+    }
+
+    /// The layer and mask of the body of `n` (a body node above a ragdoll),
+    /// set to `to` when given. None: `n` has no body.
+    pub fn body_layers(&mut self, n: NodeId, to: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let id = self.body_of(Some(n))?;
+        let b = self.world.get_mut(id)?;
+        let old = (b.layer, b.mask);
+        if let Some((layer, mask)) = to {
+            b.layer = layer;
+            b.mask = mask;
+        }
+        Some(old)
     }
 
     fn body_of(&self, n: Option<NodeId>) -> Option<RigidId> {
@@ -254,7 +270,7 @@ impl ScenePhysics {
         // A pin keeps the bodies' origins (or an origin and the pin) at
         // their distance: they swing around each other like a rod.
         let (ea, eb, len) = match joint {
-            JointType::Pin => match (self.center_of(a), self.center_of(b)) {
+            JointType::Pin | JointType::Hinge | JointType::Slider => match (self.center_of(a), self.center_of(b)) {
                 (Some(ca), Some(cb)) => (self.end_at(a, ca), self.end_at(b, cb), (ca - cb).length()),
                 (Some(ca), None) => (self.end_at(a, ca), (None, pin), (ca - pin).length()),
                 (None, Some(cb)) => ((None, pin), self.end_at(b, cb), (cb - pin).length()),
@@ -277,6 +293,36 @@ impl ScenePhysics {
         self.world.joints.push(DistanceJoint { a: ea.0, anchor_a: ea.1, b: eb.0, anchor_b: eb.1, min: lo, max: hi });
     }
 
+    /// A HingeJoint3D (around `z`) or SliderJoint3D (along `x`) at `pin`
+    /// (world), between A and B (B: the world when it has no body).
+    #[allow(clippy::too_many_arguments)]
+    fn add_axis_joint(&mut self, a: Option<NodeId>, b: Option<NodeId>, pin: Vec3, joint: JointType, z: Vec3, x: Vec3, min: f32, max: f32) {
+        let (ba, bb) = (self.body_of(a), self.body_of(b));
+        if ba.is_none() && bb.is_none() {
+            return;
+        }
+        let rot = |id: Option<RigidId>| id.and_then(|i| self.world.get(i)).map(|b| b.rot);
+        // A direction in body space (or the world's).
+        let local = |id: Option<RigidId>, v: Vec3| rot(id).map_or(v, |q| q.conjugate().rotate(v));
+        let ea = self.end_at(a, pin);
+        let eb = self.end_at(b, pin);
+        let limited = min != 0.0 || max != 0.0;
+        match joint {
+            JointType::Hinge => {
+                // Any direction across the axis, to measure the angle by.
+                let across = if z.cross(Vec3::Y).length() > 0.1 { z.cross(Vec3::Y).normalize_or_zero() } else { z.cross(Vec3::X).normalize_or_zero() };
+                let limit = limited.then(|| (min.min(max).to_radians(), max.max(min).to_radians()));
+                self.world.hinges.push(HingeJoint { a: ea.0, anchor_a: ea.1, b: eb.0, anchor_b: eb.1, axis_a: local(ba, z), axis_b: local(bb, z), ref_a: local(ba, across), ref_b: local(bb, across), limit });
+            }
+            _ => {
+                let qa = rot(ba).unwrap_or(rail_math::Quat::IDENTITY);
+                let qb = rot(bb).unwrap_or(rail_math::Quat::IDENTITY);
+                let limit = limited.then(|| (min.min(max), max.max(min)));
+                self.world.sliders.push(SliderJoint { a: ea.0, anchor_a: ea.1, b: eb.0, anchor_b: eb.1, axis_a: local(ba, x), rel: (qa.conjugate() * qb).normalize(), limit });
+            }
+        }
+    }
+
     fn add_joint_2d(&mut self, tree: &SceneTree, a: Option<NodeId>, b: Option<NodeId>, pin: Vec3, joint: JointType, min: f32, max: f32) {
         let body = |n: Option<NodeId>| n.and_then(|n| self.rigids_2d.iter().chain(&self.kins_2d).find(|f| f.node == n)).map(|f| f.id);
         let flip = |p: Vec3| Vec2::new(p.x, -p.y);
@@ -286,7 +332,7 @@ impl ScenePhysics {
         let (first, second, anchor) = match (body(a), body(b)) {
             (Some(x), Some(y)) => (x, Some(y), Vec2::ZERO),
             (Some(x), None) => (x, None, if b.is_some() { center(b).unwrap_or(pin) } else { pin }),
-            (None, Some(y)) => (y, None, if a.is_some() && joint == JointType::Pin { pin } else { center(a).unwrap_or(pin) }),
+            (None, Some(y)) => (y, None, if a.is_some() && joint != JointType::Distance { pin } else { center(a).unwrap_or(pin) }),
             (None, None) => return,
         };
         let pa = self.world_2d.get(first).map(|x| x.pos).unwrap_or(pin);
@@ -295,7 +341,8 @@ impl ScenePhysics {
             None => anchor,
         };
         let len = (pb - pa).length();
-        let (lo, hi) = if joint == JointType::Pin || max <= 0.0 { (len, len) } else { (min.clamp(0.0, max), max) };
+        // In 2D, hinges and sliders hold like pins (2D bodies do not turn).
+        let (lo, hi) = if joint != JointType::Distance || max <= 0.0 { (len, len) } else { (min.clamp(0.0, max), max) };
         self.world_2d.add_joint(DistanceJoint2D { a: first, b: second, anchor_b: anchor, min: lo, max: hi });
     }
 

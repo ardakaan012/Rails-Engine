@@ -74,6 +74,8 @@ pub trait RenderBackend {
     }
     /// This frame's quads (see `Draw2DList`).
     fn set_2d(&mut self, _list: &crate::quads::Draw2DList) {}
+    /// VSync on or off for a backend that draws straight to a window.
+    fn set_vsync(&mut self, _on: bool) {}
     /// Show the last frame (3D image under the layer) in a `win_w × win_h`
     /// window, aspect-fit to `out_w × out_h` with black bars. `false`: it
     /// could not and has stopped presenting (show frames another way).

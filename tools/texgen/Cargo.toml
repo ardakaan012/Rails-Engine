@@ -1,0 +1,14 @@
+[package]
+name = "texgen"
+description = "Makes tileable PBR texture sets (color, normal, metal-rough, occlusion), cut-out plant cards and color tables (LUTs), with materials."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rail-assets = { path = "../../crates/rail-assets" }
+
+[lints]
+workspace = true

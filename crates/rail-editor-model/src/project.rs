@@ -27,6 +27,14 @@ pub struct ProjectInfo {
     pub user_dir: String,
     /// Wait for the screen's refresh when the GPU draws the game (`vsync:`).
     pub vsync: bool,
+    /// Language the game starts in (`locale:`, a column of
+    /// translations/*.csv); empty: the files' first one.
+    pub locale: String,
+    /// Esc ends the game (`esc_quits:`); default off.
+    pub esc_quits: bool,
+    /// The software renderer draws omni/spot light shadows
+    /// (`light_shadows:`); default off.
+    pub light_shadows: bool,
 }
 
 /// Renderer choices (`renderer:` in `project.rail`): value, label, help.
@@ -77,6 +85,9 @@ impl ProjectInfo {
             renderer: renderer_value(v.get("renderer").and_then(|s| s.as_str()).unwrap_or("auto")).to_string(),
             user_dir: v.get("user_dir").and_then(|s| s.as_str()).unwrap_or("").trim().to_string(),
             vsync: v.get("vsync").and_then(|b| b.as_bool()).unwrap_or(true),
+            locale: v.get("locale").and_then(|s| s.as_str()).unwrap_or("").trim().to_string(),
+            esc_quits: v.get("esc_quits").and_then(|b| b.as_bool()).unwrap_or(false),
+            light_shadows: v.get("light_shadows").and_then(|b| b.as_bool()).unwrap_or(false),
         })
     }
 
@@ -107,6 +118,20 @@ impl ProjectInfo {
         }
         if self.vsync {
             fields.retain(|(k, _)| k != "vsync");
+        }
+        fields.retain(|(k, _)| k != "esc_quits");
+        if self.esc_quits {
+            fields.push(("esc_quits".to_string(), Value::Bool(true)));
+        }
+        fields.retain(|(k, _)| k != "light_shadows");
+        if self.light_shadows {
+            fields.push(("light_shadows".to_string(), Value::Bool(true)));
+        }
+        if self.locale.trim().is_empty() {
+            fields.retain(|(k, _)| k != "locale");
+        } else {
+            fields.retain(|(k, _)| k != "locale");
+            fields.push(("locale".to_string(), Value::str(self.locale.trim())));
         }
         let text = to_ron(&Value::Struct(Some("Project".into()), fields));
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
@@ -166,7 +191,7 @@ pub fn create(parent: &Path, name: &str, template: SceneTemplate) -> Result<Proj
     std::fs::create_dir_all(dir.join("scripts")).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut scene = EditScene::new_lit(template, &dir);
     scene.save_as(dir.join("main.rscn"))?;
-    let info = ProjectInfo { name: name.trim().to_string(), dir: dir.clone(), main_scene: "main.rscn".into(), window: (1280, 720), migrated: Vec::new(), palette: Default::default(), input: default_input(), renderer: "auto".into(), user_dir: String::new(), vsync: true };
+    let info = ProjectInfo { name: name.trim().to_string(), dir: dir.clone(), main_scene: "main.rscn".into(), window: (1280, 720), migrated: Vec::new(), palette: Default::default(), input: default_input(), renderer: "auto".into(), user_dir: String::new(), vsync: true, locale: String::new(), esc_quits: false, light_shadows: false };
     info.save()?;
     Ok(info)
 }
@@ -187,7 +212,7 @@ pub fn adopt(dir: &Path) -> Result<ProjectInfo, String> {
         }
     };
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Project".into());
-    let info = ProjectInfo { name, dir: dir.to_path_buf(), main_scene: main, window: (1280, 720), migrated, palette: Default::default(), input: default_input(), renderer: "auto".into(), user_dir: String::new(), vsync: true };
+    let info = ProjectInfo { name, dir: dir.to_path_buf(), main_scene: main, window: (1280, 720), migrated, palette: Default::default(), input: default_input(), renderer: "auto".into(), user_dir: String::new(), vsync: true, locale: String::new(), esc_quits: false, light_shadows: false };
     info.save()?;
     Ok(info)
 }

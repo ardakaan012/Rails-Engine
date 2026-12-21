@@ -1,13 +1,15 @@
 //! The script debugger in the editor: breakpoints (click a line number in
 //! the Script workspace), the Debugger tab (continue, step over / into /
 //! out, call stack, variables) and the jump to the line where a script
-//! stopped. It works for the game in the Game tab, which runs in the
-//! editor's own process; a game in its own window is not debugged.
+//! stopped. It works for the game in the Game tab (in the editor's own
+//! process) and, over a local connection, for a game in its own window
+//! and for exported games started with `--debug 127.0.0.1:PORT`.
 
 use crate::app::{BottomTab, EditorApp, Workspace};
 use crate::{icons, theme};
 use eframe::egui::{self, RichText};
-use rail_script::v2::debug::{self, Step};
+use rail_script::v2::debug::{self, Paused, Step};
+use rail_script::v2::debug_link::{EditorLink, DEFAULT_PORT};
 
 #[derive(Default)]
 pub struct DebugUi {
@@ -18,6 +20,10 @@ pub struct DebugUi {
     seen: Option<(String, u32, usize)>,
     /// Where to go back to after Continue (the Game tab).
     return_to: Option<Workspace>,
+    /// Games in their own window / exported games connect here.
+    pub link: Option<EditorLink>,
+    link_error: Option<String>,
+    link_started: bool,
 }
 
 impl DebugUi {
@@ -31,17 +37,64 @@ impl DebugUi {
     }
 }
 
-/// Before the game's frame: hand the breakpoints to the scripts.
+impl DebugUi {
+    /// Where a script is stopped: in the Game tab, else in a connected game.
+    pub fn paused(&self) -> Option<Paused> {
+        debug::paused().or_else(|| self.link.as_ref().and_then(|l| l.paused.clone()))
+    }
+
+    /// The address games connect to (None: not listening).
+    pub fn address(&self) -> Option<String> {
+        self.link.as_ref().map(EditorLink::address)
+    }
+
+    /// Start listening (once).
+    pub fn start_link(&mut self) {
+        if self.link_started {
+            return;
+        }
+        self.link_started = true;
+        match EditorLink::listen(DEFAULT_PORT) {
+            Ok(mut l) => {
+                l.set_breakpoints(&self.breakpoints);
+                self.link = Some(l);
+            }
+            Err(e) => self.link_error = Some(e.to_string()),
+        }
+    }
+}
+
+/// Before the game's frame: hand the breakpoints to the scripts (here and
+/// in a connected game), and read what a connected game sent.
 pub fn sync(app: &mut EditorApp) {
+    app.dbg.start_link();
     if app.dbg.breakpoints != app.dbg.synced {
         app.dbg.synced = app.dbg.breakpoints.clone();
         debug::set_breakpoints(app.dbg.synced.clone());
+        let list = app.dbg.synced.clone();
+        if let Some(l) = &mut app.dbg.link {
+            l.set_breakpoints(&list);
+        }
+    }
+    let mut events = Vec::new();
+    if let Some(l) = &mut app.dbg.link {
+        let had = l.game.is_some();
+        events = l.poll();
+        let has = l.game.is_some();
+        if had && !has {
+            app.log("The debugged game disconnected.".to_string());
+        }
+    }
+    for e in events {
+        if let rail_script::v2::debug_link::Event::Hello(name) = e {
+            app.log(format!("Script debugger: {} connected.", if name.is_empty() { "a game" } else { &name }));
+        }
     }
 }
 
 /// After the game's frame: a new stop opens the script at its line.
 pub fn after_step(app: &mut EditorApp) {
-    let Some(p) = debug::paused() else {
+    let Some(p) = app.dbg.paused() else {
         app.dbg.seen = None;
         return;
     };
@@ -66,10 +119,13 @@ pub fn after_step(app: &mut EditorApp) {
 
 /// Go on from a stop.
 pub fn go(app: &mut EditorApp, step: Step) {
-    if !debug::is_paused() {
+    if debug::is_paused() {
+        debug::request(step);
+    } else if let Some(l) = app.dbg.link.as_mut().filter(|l| l.paused.is_some()) {
+        l.step(step);
+    } else {
         return;
     }
-    debug::request(step);
     if step == Step::Continue {
         if let Some(w) = app.dbg.return_to.take() {
             app.workspace = w;
@@ -88,7 +144,7 @@ pub fn reset(app: &mut EditorApp) {
 /// step out. Returns true when F5 was used for Continue.
 pub fn shortcuts(app: &mut EditorApp, ctx: &egui::Context) -> bool {
     use egui::{Key, Modifiers};
-    if !debug::is_paused() {
+    if app.dbg.paused().is_none() {
         return false;
     }
     let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -110,13 +166,14 @@ pub fn shortcuts(app: &mut EditorApp, ctx: &egui::Context) -> bool {
 }
 
 /// The line a script is stopped on in `file` (for the code editor).
-pub fn paused_line(file: &str) -> Option<u32> {
-    debug::paused().filter(|p| p.file == file).map(|p| p.line)
+pub fn paused_line(dbg: &DebugUi, file: &str) -> Option<u32> {
+    dbg.paused().filter(|p| p.file == file).map(|p| p.line)
 }
 
 /// The Debugger tab.
 pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
-    let paused = debug::paused();
+    let paused = app.dbg.paused();
+    let remote = app.dbg.link.as_ref().and_then(|l| l.game.clone());
     ui.horizontal(|ui| {
         let on = paused.is_some();
         for (label, tip, step) in [
@@ -134,12 +191,30 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             Some(p) => {
                 ui.label(RichText::new(format!("Stopped: {}, line {}", p.file, p.line)).color(theme::warning()));
             }
-            None if app.embedded.is_some() => {
+            None if app.embedded.is_some() || remote.is_some() => {
                 ui.label(RichText::new("Running. Click a line number in a script to stop there.").color(theme::text_dim()));
             }
             None => {
-                ui.label(RichText::new("Play in the Game tab to debug. Click a line number in a script to set a breakpoint.").color(theme::text_dim()));
+                ui.label(RichText::new("Press Play to debug. Click a line number in a script to set a breakpoint.").color(theme::text_dim()));
             }
+        }
+    });
+    ui.horizontal(|ui| {
+        match (&remote, app.dbg.address(), &app.dbg.link_error) {
+            (Some(name), _, _) => {
+                let name = if name.is_empty() { "a game" } else { name.as_str() };
+                ui.label(RichText::new(format!("● Connected: {name}")).small().color(theme::success()));
+            }
+            (None, Some(addr), _) => {
+                ui.label(RichText::new(format!("A game in its own window connects by itself. To debug an exported game, start it with:  --debug {addr}")).small().color(theme::text_dim()));
+                if ui.small_button("Copy").on_hover_text("Copy the command-line option.").clicked() {
+                    ui.ctx().copy_text(format!("--debug {addr}"));
+                }
+            }
+            (None, None, Some(e)) => {
+                ui.label(RichText::new(format!("Games in their own window cannot be debugged: {e}")).small().color(theme::warning()));
+            }
+            _ => {}
         }
     });
     ui.separator();

@@ -1,0 +1,15 @@
+[package]
+name = "gltool"
+description = "Small edits to .glb models: finger bones for the soldiers, rifle sights."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rail-assets = { path = "../../crates/rail-assets" }
+rail-math = { path = "../../crates/rail-math" }
+
+[lints]
+workspace = true

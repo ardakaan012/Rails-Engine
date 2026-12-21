@@ -161,6 +161,58 @@ pub struct DistanceJoint {
     pub max: f32,
 }
 
+/// A door hinge between two bodies (or a body and the world): the anchors
+/// stay together and the bodies only turn around the hinge's axis
+/// (`axis_a` on A, `axis_b` on B; body space, or world without a body).
+/// `limit`: the angle (radians) stays in `lo..=hi`.
+#[derive(Clone, Copy, Debug)]
+pub struct HingeJoint {
+    pub a: Option<BodyId>,
+    pub anchor_a: Vec3,
+    pub b: Option<BodyId>,
+    pub anchor_b: Vec3,
+    pub axis_a: Vec3,
+    pub axis_b: Vec3,
+    /// A direction across the axis on each body; the angle is measured
+    /// between them (0 where the joint was made).
+    pub ref_a: Vec3,
+    pub ref_b: Vec3,
+    pub limit: Option<(f32, f32)>,
+}
+
+/// A ball joint (a shoulder, a hip): the anchors stay together and the
+/// bodies turn freely about it, up to `swing` radians between `axis_a` (on
+/// A) and `axis_b` (on B) when given (body space, or world without a body),
+/// and up to `twist` radians about that axis (measured between `ref_a` and
+/// `ref_b`, directions across the axes; 0 where the joint was made).
+#[derive(Clone, Copy, Debug)]
+pub struct BallJoint {
+    pub a: Option<BodyId>,
+    pub anchor_a: Vec3,
+    pub b: Option<BodyId>,
+    pub anchor_b: Vec3,
+    pub axis_a: Vec3,
+    pub axis_b: Vec3,
+    pub swing: Option<f32>,
+    pub ref_a: Vec3,
+    pub ref_b: Vec3,
+    pub twist: Option<f32>,
+}
+
+/// A rail: B keeps its turn relative to A and moves only along `axis_a`
+/// (A's body space, or world); `limit`: how far along it (meters).
+#[derive(Clone, Copy, Debug)]
+pub struct SliderJoint {
+    pub a: Option<BodyId>,
+    pub anchor_a: Vec3,
+    pub b: Option<BodyId>,
+    pub anchor_b: Vec3,
+    pub axis_a: Vec3,
+    /// B's rotation relative to A (A⁻¹·B) when the joint was made.
+    pub rel: Quat,
+    pub limit: Option<(f32, f32)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RayHit {
     pub body: BodyId,
@@ -203,12 +255,35 @@ const SLEEP_SPEED: f32 = 0.06;
 const SLEEP_SPIN: f32 = 0.1;
 const SLEEP_TIME: f32 = 0.5;
 
+fn is_big(moved: f32, turned: f32) -> bool {
+    moved > 0.002 || turned > 0.01
+}
+
+/// A joint's correction wakes a body (and restarts its count toward
+/// sleep) only when it is more than a nudge: tiny ones, which joints make
+/// every step, would keep a resting chain (a ragdoll, a hanging lamp)
+/// awake and creeping for ever.
+fn wake_if_big(b: &mut Body, moved: f32, turned: f32) {
+    if is_big(moved, turned) {
+        b.sleeping = false;
+        b.sleep_time = 0.0;
+    }
+}
+
+/// Passes over the hinges and sliders per step (stiffer with more).
+const JOINT_ITERATIONS: usize = 4;
+/// Gap a ball joint leaves alone (meters).
+const BALL_SLOP: f32 = 0.001;
+
 pub struct RigidWorld {
     pub gravity: Vec3,
     bodies: Vec<Body>,
     free: Vec<u32>,
     meshes: Vec<Arc<TriMesh>>,
     pub joints: Vec<DistanceJoint>,
+    pub hinges: Vec<HingeJoint>,
+    pub sliders: Vec<SliderJoint>,
+    pub balls: Vec<BallJoint>,
     // Per-step scratch, kept between steps.
     order: Vec<u32>,
     solves: Vec<Solve>,
@@ -235,6 +310,9 @@ impl RigidWorld {
             free: Vec::new(),
             meshes: Vec::new(),
             joints: Vec::new(),
+            hinges: Vec::new(),
+            sliders: Vec::new(),
+            balls: Vec::new(),
             order: Vec::new(),
             solves: Vec::new(),
             manifold: Manifold::default(),
@@ -349,6 +427,9 @@ impl RigidWorld {
             b.placed.clear();
             self.free.push(id.index);
             self.joints.retain(|j| j.a != Some(id) && j.b != Some(id));
+            self.balls.retain(|j| j.a != Some(id) && j.b != Some(id));
+            self.hinges.retain(|j| j.a != Some(id) && j.b != Some(id));
+            self.sliders.retain(|j| j.a != Some(id) && j.b != Some(id));
         }
     }
 
@@ -422,6 +503,16 @@ impl RigidWorld {
             b.place();
         }
         self.solve_joints();
+        if !self.hinges.is_empty() || !self.sliders.is_empty() || !self.balls.is_empty() {
+            for _ in 0..JOINT_ITERATIONS {
+                self.solve_hinges(dt);
+                self.solve_sliders(dt);
+                self.solve_balls(dt);
+            }
+            for b in self.bodies.iter_mut().filter(|b| b.alive && b.moves()) {
+                b.place();
+            }
+        }
         self.sleep(dt);
     }
 
@@ -649,6 +740,194 @@ impl RigidWorld {
         }
     }
 
+    /// A body's rotation, or none for the world.
+    fn rot_of(&self, id: Option<BodyId>) -> Quat {
+        id.and_then(|i| self.get(i)).map_or(Quat::IDENTITY, |b| b.rot)
+    }
+
+    /// A dynamic body's slot (static, kinematic and the world do not move).
+    /// A body index that is asleep (no body: counts as asleep).
+    fn asleep(&self, i: Option<usize>) -> bool {
+        i.is_none_or(|i| self.bodies[i].sleeping)
+    }
+
+    fn movable(&self, id: Option<BodyId>) -> Option<usize> {
+        let id = id?;
+        self.get(id).filter(|b| b.kind == BodyType::Dynamic).map(|_| id.index as usize)
+    }
+
+    /// Remove the gap `c` between two anchor points (`c` = B's point − A's
+    /// point; `ra`, `rb` from the bodies' centers): moves and turns both
+    /// by their lightness; their velocities take the move (÷ dt).
+    #[allow(clippy::too_many_arguments)]
+    fn push_apart(&mut self, ia: Option<usize>, ib: Option<usize>, ra: Vec3, rb: Vec3, c: Vec3, dt: f32) {
+        let len = c.length();
+        if len < 1e-6 {
+            return;
+        }
+        let n = c * (1.0 / len);
+        let w = |i: Option<usize>, r: Vec3| {
+            i.map_or(0.0, |i| {
+                let b = &self.bodies[i];
+                let rn = r.cross(n);
+                b.inv_mass + rn.dot(b.inv_i(rn))
+            })
+        };
+        let total = w(ia, ra) + w(ib, rb);
+        if total <= 0.0 {
+            return;
+        }
+        let p = n * (len / total);
+        for (i, r, side) in [(ia, ra, 1.0f32), (ib, rb, -1.0)] {
+            let Some(i) = i else { continue };
+            let b = &mut self.bodies[i];
+            let dp = p * (side * b.inv_mass);
+            let dr = b.inv_i(r.cross(p * side));
+            // A sleeping body ignores nudges (they would build up speed in
+            // it while it sleeps).
+            if b.sleeping && !is_big(dp.length(), dr.length()) {
+                continue;
+            }
+            b.pos += dp;
+            b.rot = b.rot.integrate(dr, 1.0);
+            b.vel += dp * (1.0 / dt);
+            b.ang_vel += dr * (1.0 / dt);
+            wake_if_big(b, dp.length(), dr.length());
+        }
+    }
+
+    /// Turn A by +`d` and B by −`d` (radians, as a vector), shared by how
+    /// easily each turns about that axis.
+    fn turn_apart(&mut self, ia: Option<usize>, ib: Option<usize>, d: Vec3, dt: f32) {
+        let ang = d.length();
+        if ang < 1e-6 {
+            return;
+        }
+        let n = d * (1.0 / ang);
+        let w = |i: Option<usize>| i.map_or(0.0, |i| n.dot(self.bodies[i].inv_i(n)));
+        let total = w(ia) + w(ib);
+        if total <= 0.0 {
+            return;
+        }
+        let k = ang / total;
+        for (i, side) in [(ia, 1.0f32), (ib, -1.0)] {
+            let Some(i) = i else { continue };
+            let b = &mut self.bodies[i];
+            let dr = b.inv_i(n * (k * side));
+            if b.sleeping && !is_big(0.0, dr.length()) {
+                continue;
+            }
+            b.rot = b.rot.integrate(dr, 1.0);
+            b.ang_vel += dr * (1.0 / dt);
+            wake_if_big(b, 0.0, dr.length());
+        }
+    }
+
+    fn solve_balls(&mut self, dt: f32) {
+        for k in 0..self.balls.len() {
+            let j = self.balls[k];
+            let (ia, ib) = (self.movable(j.a), self.movable(j.b));
+            if ia.is_none() && ib.is_none() || self.asleep(ia) && self.asleep(ib) {
+                continue;
+            }
+            // Small errors are left alone (they would keep the bodies
+            // awake and creeping); a resting chain can fall asleep.
+            let (pa, _, _) = self.anchor(j.a, j.anchor_a);
+            let (pb, _, _) = self.anchor(j.b, j.anchor_b);
+            let ca = ia.map_or(pa, |i| self.bodies[i].pos);
+            let cb = ib.map_or(pb, |i| self.bodies[i].pos);
+            if (pb - pa).length() > BALL_SLOP {
+                self.push_apart(ia, ib, pa - ca, pb - cb, pb - pa, dt);
+            }
+            if let Some(limit) = j.swing {
+                let (qa, qb) = (self.rot_of(j.a), self.rot_of(j.b));
+                let (aa, ab) = (qa.rotate(j.axis_a).normalize_or_zero(), qb.rotate(j.axis_b).normalize_or_zero());
+                let angle = aa.dot(ab).clamp(-1.0, 1.0).acos();
+                if angle > limit + 0.005 {
+                    let axis = aa.cross(ab).normalize_or_zero();
+                    self.turn_apart(ia, ib, axis * (angle - limit), dt);
+                }
+            }
+            if let Some(limit) = j.twist {
+                // Twist about B's axis: A's reference brought across onto
+                // the plane at right angles to it, against B's.
+                let (qa, qb) = (self.rot_of(j.a), self.rot_of(j.b));
+                let ab = qb.rotate(j.axis_b).normalize_or_zero();
+                let flat = |v: Vec3| (v - ab * v.dot(ab)).normalize_or_zero();
+                let (ra, rb) = (flat(qa.rotate(j.ref_a)), flat(qb.rotate(j.ref_b)));
+                if ra != Vec3::ZERO && rb != Vec3::ZERO {
+                    let angle = ra.cross(rb).dot(ab).atan2(ra.dot(rb));
+                    let over = angle - angle.clamp(-limit, limit);
+                    if over.abs() > 0.005 {
+                        self.turn_apart(ia, ib, ab * over, dt);
+                    }
+                }
+            }
+        }
+    }
+
+    fn solve_hinges(&mut self, dt: f32) {
+        for k in 0..self.hinges.len() {
+            let j = self.hinges[k];
+            let (ia, ib) = (self.movable(j.a), self.movable(j.b));
+            if ia.is_none() && ib.is_none() || self.asleep(ia) && self.asleep(ib) {
+                continue;
+            }
+            // The anchors stay together.
+            let (pa, _, _) = self.anchor(j.a, j.anchor_a);
+            let (pb, _, _) = self.anchor(j.b, j.anchor_b);
+            let ca = ia.map_or(pa, |i| self.bodies[i].pos);
+            let cb = ib.map_or(pb, |i| self.bodies[i].pos);
+            self.push_apart(ia, ib, pa - ca, pb - cb, pb - pa, dt);
+            // Only turns around the axis: line the axes up.
+            let (qa, qb) = (self.rot_of(j.a), self.rot_of(j.b));
+            let (aa, ab) = (qa.rotate(j.axis_a), qb.rotate(j.axis_b));
+            self.turn_apart(ia, ib, aa.cross(ab), dt);
+            // The angle's limits.
+            if let Some((lo, hi)) = j.limit {
+                let (qa, qb) = (self.rot_of(j.a), self.rot_of(j.b));
+                let aa = qa.rotate(j.axis_a);
+                let (ra, rb) = (qa.rotate(j.ref_a), qb.rotate(j.ref_b));
+                let angle = ra.cross(rb).dot(aa).atan2(ra.dot(rb));
+                let over = angle - angle.clamp(lo, hi);
+                if over != 0.0 {
+                    self.turn_apart(ia, ib, aa * over, dt);
+                }
+            }
+        }
+    }
+
+    fn solve_sliders(&mut self, dt: f32) {
+        for k in 0..self.sliders.len() {
+            let j = self.sliders[k];
+            let (ia, ib) = (self.movable(j.a), self.movable(j.b));
+            if ia.is_none() && ib.is_none() {
+                continue;
+            }
+            // No turning against each other: B = A · rel.
+            let (qa, qb) = (self.rot_of(j.a), self.rot_of(j.b));
+            let want = (qa * j.rel).normalize();
+            let mut e = qb * want.conjugate();
+            if e.w < 0.0 {
+                e = Quat::new(-e.x, -e.y, -e.z, -e.w);
+            }
+            self.turn_apart(ia, ib, Vec3::new(e.x, e.y, e.z) * 2.0, dt);
+            // Only along the axis (and within the limits).
+            let (pa, _, _) = self.anchor(j.a, j.anchor_a);
+            let (pb, _, _) = self.anchor(j.b, j.anchor_b);
+            let axis = self.rot_of(j.a).rotate(j.axis_a).normalize_or_zero();
+            let d = pb - pa;
+            let t = d.dot(axis);
+            let mut c = d - axis * t;
+            if let Some((lo, hi)) = j.limit {
+                c += axis * (t - t.clamp(lo, hi));
+            }
+            let ca = ia.map_or(pa, |i| self.bodies[i].pos);
+            let cb = ib.map_or(pb, |i| self.bodies[i].pos);
+            self.push_apart(ia, ib, pa - ca, pb - cb, c, dt);
+        }
+    }
+
     fn sleep(&mut self, dt: f32) {
         for b in self.bodies.iter_mut().filter(|b| b.alive && b.kind == BodyType::Dynamic && !b.sleeping) {
             if b.vel.length() < SLEEP_SPEED && b.ang_vel.length() < SLEEP_SPIN {
@@ -782,6 +1061,36 @@ mod tests {
     }
 
     #[test]
+    fn hinges_turn_doors_and_sliders_keep_to_their_rail() {
+        let mut w = RigidWorld::new();
+        // A door (1 × 2 × 0.1) hinged to the world at its left edge, around +Y.
+        let door = body(&mut w, Geom::Box { half: Vec3::new(0.5, 1.0, 0.05) }, Vec3::new(0.5, 1.0, 0.0), Quat::IDENTITY);
+        let across = Vec3::new(1.0, 0.0, 0.0);
+        w.hinges.push(HingeJoint { a: Some(door), anchor_a: Vec3::new(-0.5, 0.0, 0.0), b: None, anchor_b: Vec3::new(0.0, 1.0, 0.0), axis_a: Vec3::Y, axis_b: Vec3::Y, ref_a: across, ref_b: across, limit: Some((-1.5, 1.5)) });
+        w.apply_impulse(door, Vec3::new(0.0, 0.0, -2.0));
+        run(&mut w, 1.5);
+        let d = w.get(door).unwrap();
+        let edge = d.pos + d.rot.rotate(Vec3::new(-0.5, 0.0, 0.0));
+        assert!((edge - Vec3::new(0.0, 1.0, 0.0)).length() < 0.05, "the hinge holds: {edge:?}");
+        let up = d.rot.rotate(Vec3::Y);
+        assert!(up.y > 0.99, "it stays upright: {up:?}");
+        let facing = d.rot.rotate(across);
+        let angle = facing.z.atan2(facing.x).abs();
+        assert!(angle > 0.3 && angle < 1.55, "it swung open, within its limit: {angle}");
+        // A block on a horizontal rail along X: gravity does not pull it off,
+        // a push moves it along, it does not turn and stops at the limit.
+        let block = body(&mut w, Geom::Box { half: Vec3::splat(0.25) }, Vec3::new(10.0, 3.0, 0.0), Quat::IDENTITY);
+        w.sliders.push(SliderJoint { a: None, anchor_a: Vec3::new(10.0, 3.0, 0.0), b: Some(block), anchor_b: Vec3::ZERO, axis_a: Vec3::X, rel: Quat::IDENTITY, limit: Some((-1.0, 2.0)) });
+        w.apply_impulse(block, Vec3::new(1.0, 0.0, 0.5));
+        w.get_mut(block).unwrap().ang_vel = Vec3::new(1.0, 2.0, 0.0);
+        run(&mut w, 2.0);
+        let b = w.get(block).unwrap();
+        assert!((b.pos.y - 3.0).abs() < 0.05 && b.pos.z.abs() < 0.05, "on the rail: {:?}", b.pos);
+        assert!(b.pos.x > 10.5 && b.pos.x < 12.05, "slid along, up to the limit: {:?}", b.pos);
+        assert!(b.rot.rotate(Vec3::X).x > 0.99, "not turned: {:?}", b.rot);
+    }
+
+    #[test]
     fn meshes_layers_kinematic_joints_and_queries() {
         let mut w = RigidWorld::new();
         // A mesh ground (two triangles) and a ball on it.
@@ -822,4 +1131,44 @@ mod tests {
         w.remove(ball);
         assert!(w.get(ball).is_none());
     }
+
+    #[test]
+    fn ball_joints_hold_together_and_limit_the_swing() {
+        let mut w = RigidWorld::new();
+        // A rod hanging from a world point 5 m up (its top end on the point).
+        let rod = w.add(&BodyDesc { pos: Vec3::new(0.0, 4.0, 0.0), shapes: vec![BodyShape { geom: Geom::capsule(0.1, 2.0), pos: Vec3::ZERO, rot: Quat::IDENTITY }], ..BodyDesc::default() }).unwrap();
+        w.balls.push(BallJoint { a: None, anchor_a: Vec3::new(0.0, 5.0, 0.0), b: Some(rod), anchor_b: Vec3::new(0.0, 1.0, 0.0), axis_a: Vec3::new(0.0, -1.0, 0.0), axis_b: Vec3::new(0.0, -1.0, 0.0), swing: Some(0.3), ref_a: Vec3::X, ref_b: Vec3::X, twist: None });
+        // Kicked hard sideways: it swings, but only 0.3 rad from hanging.
+        w.apply_impulse(rod, Vec3::new(8.0, 0.0, 0.0));
+        let mut most = 0.0f32;
+        for _ in 0..240 {
+            w.step(1.0 / 60.0);
+            let b = w.get(rod).unwrap();
+            let top = b.pos + b.rot.rotate(Vec3::new(0.0, 1.0, 0.0));
+            assert!((top - Vec3::new(0.0, 5.0, 0.0)).length() < 0.05, "the joint holds: {top:?}");
+            let down = b.rot.rotate(Vec3::new(0.0, -1.0, 0.0));
+            most = most.max(down.dot(Vec3::new(0.0, -1.0, 0.0)).clamp(-1.0, 1.0).acos());
+        }
+        assert!(most > 0.2 && most < 0.36, "swung up to the limit: {most}");
+        // Removing the body removes its joint.
+        w.remove(rod);
+        assert!(w.balls.is_empty());
+    }
+
+    #[test]
+    fn ball_joints_limit_the_twist() {
+        let mut w = RigidWorld::new();
+        let rod = w.add(&BodyDesc { pos: Vec3::new(0.0, 4.0, 0.0), gravity_scale: 0.0, shapes: vec![BodyShape { geom: Geom::capsule(0.1, 2.0), pos: Vec3::ZERO, rot: Quat::IDENTITY }], ..BodyDesc::default() }).unwrap();
+        w.balls.push(BallJoint { a: None, anchor_a: Vec3::new(0.0, 5.0, 0.0), b: Some(rod), anchor_b: Vec3::new(0.0, 1.0, 0.0), axis_a: Vec3::new(0.0, -1.0, 0.0), axis_b: Vec3::new(0.0, -1.0, 0.0), swing: Some(0.3), ref_a: Vec3::X, ref_b: Vec3::X, twist: Some(0.4) });
+        // Spun hard about its own length: it stops near 0.4 rad of twist.
+        w.get_mut(rod).unwrap().ang_vel = Vec3::new(0.0, 10.0, 0.0);
+        let mut most = 0.0f32;
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+            let x = w.get(rod).unwrap().rot.rotate(Vec3::X);
+            most = most.max(x.z.atan2(x.x).abs());
+        }
+        assert!(most > 0.3 && most < 0.5, "twisted up to the limit: {most}");
+    }
+
 }

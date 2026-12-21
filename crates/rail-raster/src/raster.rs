@@ -5,7 +5,8 @@
 
 use crate::framebuffer::Band;
 use crate::palette::Palette;
-use crate::pipeline::{FrameData, FrameParams, ScreenPoint, ScreenTri, ShadowTri, VisibilityMask, TRI_DOOR, TRI_FOG, TRI_SHADOW, TRI_TEX, TRI_VIS_PIXEL};
+use crate::light_shadow::{CubeShadow, MAX_LIGHT_SHADOWS};
+use crate::pipeline::{BumpTri, FrameData, FrameParams, ScreenPoint, ScreenTri, ShadowTri, SHADOW_ATTRS, VisibilityMask, TRI_BAKED, TRI_BUMP, TRI_DOOR, TRI_FOG, TRI_SHADOW, TRI_TEX, TRI_VIS_PIXEL};
 use crate::shadow::ShadowMap;
 use rail_render::{Image, Sampler, TextureHandle};
 
@@ -40,14 +41,19 @@ pub fn raster_band(frame: &FrameData, band: &mut Band, palette: Option<&Palette>
             Some(s) if t.flags & TRI_TEX != 0 => (s.get(TextureHandle(t.tex)), s.sampler(TextureHandle(t.tex))),
             _ => (None, Sampler::default()),
         };
-        let sh = if t.flags & TRI_SHADOW != 0 { frame.shadow_tris.get(t.shadow as usize).filter(|_| frame.shadow.active) } else { None };
+        let sh = if t.flags & TRI_SHADOW != 0 { frame.shadow_tris.get(t.shadow as usize).filter(|_| frame.shadow.active || frame.light_maps.iter().any(|m| m.active)) } else { None };
         let map = &frame.shadow;
+        let cubes = &frame.light_maps;
+        let bump = match frame.textures.as_deref() {
+            Some(s) if t.flags & TRI_BUMP != 0 => frame.bump_tris.get(t.bump as usize).and_then(|b| s.get(TextureHandle(b.tex)).filter(|i| i.w > 0 && i.h > 0).map(|i| (i, b))),
+            _ => None,
+        };
         macro_rules! go {
             ($($f:literal $v:literal $s:literal),*) => {
                 match (t.flags & TRI_FOG != 0, t.flags & TRI_VIS_PIXEL != 0, sh.is_some()) {
                     $(($f, $v, $s) => match tex {
-                        None => raster_tri::<$f, $v, false, $s>(t, band, p, &vis, &EMPTY, smp, sh, map),
-                        Some(img) => raster_tri::<$f, $v, true, $s>(t, band, p, &vis, img, smp, sh, map),
+                        None => raster_tri::<$f, $v, false, $s>(t, band, p, &vis, &EMPTY, smp, sh, map, cubes, None),
+                        Some(img) => raster_tri::<$f, $v, true, $s>(t, band, p, &vis, img, smp, sh, map, cubes, bump),
                     },)*
                 }
             };
@@ -55,14 +61,14 @@ pub fn raster_band(frame: &FrameData, band: &mut Band, palette: Option<&Palette>
         go!(false false false, true false false, false true false, true true false, false false true, true false true, false true true, true true true);
     }
     if let Some(sky) = &p.sky {
-        crate::sky::fill(sky, band, p.width, p.height, frame.textures.as_deref());
+        crate::sky::fill(sky, band, p.width, p.height, frame.textures.as_deref(), &p.height_fog, p.eye);
     }
     for pt in &frame.points {
         raster_point(pt, band);
     }
     if let Some(tone) = &p.tone {
         let n = band.rows() * band.w;
-        tone.apply(&mut band.color[..n]);
+        tone.apply_rows(&mut band.color[..n], band.w, band.y0, p.width, p.height);
     }
     if let Some(pal) = palette {
         pal.apply(band, p.dither);
@@ -87,7 +93,7 @@ fn top_left_bias(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
     }
 }
 
-const NA: usize = 9; // z, iw, r, g, b, wx, wz, u, v
+const NA: usize = 10; // z, iw, r, g, b, wx, wz, u, v, height fog
 
 /// 4×4 ordered-dither thresholds (0..255) for see-through surfaces.
 const BAYER: [u8; 16] = [8, 136, 40, 168, 200, 72, 232, 104, 56, 184, 24, 152, 248, 120, 216, 88];
@@ -117,8 +123,9 @@ fn bilinear(img: &Image, x: f32, y: f32, repeat: bool) -> (f32, f32, f32, f32) {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW: bool>(t: &ScreenTri, band: &mut Band, p: &FrameParams, vis: &VisibilityMask, img: &Image, smp: Sampler, sh: Option<&ShadowTri>, map: &ShadowMap) {
+fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW: bool>(t: &ScreenTri, band: &mut Band, p: &FrameParams, vis: &VisibilityMask, img: &Image, smp: Sampler, sh: Option<&ShadowTri>, map: &ShadowMap, cubes: &[CubeShadow; MAX_LIGHT_SHADOWS], bump: Option<(&Image, &BumpTri)>) {
     let v = &t.v;
+    let baked = TEX && t.flags & TRI_BAKED != 0;
     let snap = |f: f32| (f * SUB_F).round() as i64;
     let (x0, y0) = (snap(v[0].x), snap(v[0].y));
     let (x1, y1) = (snap(v[1].x), snap(v[1].y));
@@ -159,12 +166,15 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
     let b1dy = s1y as f32 * inv_area;
     let b2dx = s2x as f32 * inv_area;
     let b2dy = s2y as f32 * inv_area;
-    let at = |sv: &crate::pipeline::ScreenVert| [sv.z, sv.iw, sv.r, sv.g, sv.b, sv.wx, sv.wz, sv.u, sv.v];
+    let at = |sv: &crate::pipeline::ScreenVert| [sv.z, sv.iw, sv.r, sv.g, sv.b, sv.wx, sv.wz, sv.u, sv.v, sv.f];
+    // Height fog: its color, and the amount is stepped (attribute 9).
+    let hfog = t.hfog != crate::pipeline::NO_FOG;
+    let (hr, hg, hb) = (((t.hfog >> 16) & 0xff) as f32 / 255.0, ((t.hfog >> 8) & 0xff) as f32 / 255.0, (t.hfog & 0xff) as f32 / 255.0);
     let (a0, a1, a2) = (at(&v[0]), at(&v[1]), at(&v[2]));
     let mut row = [0.0f32; NA];
     let mut dx = [0.0f32; NA];
     let mut dy = [0.0f32; NA];
-    let na = if TEX {
+    let na = if TEX || hfog {
         NA
     } else if VISION {
         7
@@ -186,11 +196,13 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
     }
 
     // Shadow-map position and shadow scale, × 1/w (only with SHADOW).
-    let (mut srow, mut sdx, mut sdy) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+    let (mut srow, mut sdx, mut sdy) = ([0.0f32; SHADOW_ATTRS], [0.0f32; SHADOW_ATTRS], [0.0f32; SHADOW_ATTRS]);
+    // Attributes to step: the sun's, and the cubes' that are on.
+    let ns = if cubes.iter().any(|c| c.active) { SHADOW_ATTRS } else { 4 };
     if SHADOW {
         if let Some(st) = sh {
             let (s0, s1, s2) = (st.v[0], st.v[1], st.v[2]);
-            for k in 0..4 {
+            for k in 0..ns {
                 let d1 = s1[k] - s0[k];
                 let d2 = s2[k] - s0[k];
                 srow[k] = s0[k] + d1 * b1 + d2 * b2;
@@ -228,6 +240,8 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
                     let mut r = a[2] * wv;
                     let mut g = a[3] * wv;
                     let mut b = a[4] * wv;
+                    // Lightmapped: the share of light kept in sun shadow.
+                    let mut share = -1.0f32;
                     if TEX {
                         let u = a[7] * wv;
                         let v = a[8] * wv;
@@ -240,20 +254,52 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
                             let texel = img.px[ty * tstride + tx];
                             (((texel >> 16) & 0xff) as f32, ((texel >> 8) & 0xff) as f32, (texel & 0xff) as f32, (texel >> 24) as f32)
                         };
-                        if ta < 128.0 {
+                        if baked {
+                            // (In the filmic look the texture is sRGB, like
+                            // the colors this renderer lights as they are.)
+                            share = ((ta * INV255) * 2.0 - 1.0).clamp(0.0, 1.0);
+                        } else if ta < 128.0 {
                             hole = true;
                         }
                         r *= tr * INV255;
                         g *= tg * INV255;
                         b *= tb * INV255;
+                        // Normal map: brighter where it faces the sun.
+                        if let Some((nm, bt)) = bump {
+                            let nx = ((u * nm.w as f32) as usize).min(nm.w as usize - 1);
+                            let ny = ((v * nm.h as f32) as usize).min(nm.h as usize - 1);
+                            let q = nm.px[ny * nm.w as usize + nx];
+                            const K: f32 = 2.0 / 255.0;
+                            let d = (((q >> 16) & 0xff) as f32 * K - 1.0) * bt.light[0] + (((q >> 8) & 0xff) as f32 * K - 1.0) * bt.light[1] + ((q & 0xff) as f32 * K - 1.0) * bt.light[2];
+                            let f = (bt.k0 + bt.k1 * d.max(0.0)).clamp(0.0, 2.0);
+                            r *= f;
+                            g *= f;
+                            b *= f;
+                        }
                     }
                     if !hole {
                         drow[x] = z;
                         if SHADOW {
-                            let lit = map.light(sa[0] * wv, sa[1] * wv, sa[2] * wv);
-                            if lit < 1.0 {
-                                // Shadow takes away the sun's share.
-                                let k = 1.0 - (1.0 - sa[3] * wv) * (1.0 - lit);
+                            let mut k = 1.0f32;
+                            if map.active {
+                                let lit = map.light(sa[0] * wv, sa[1] * wv, sa[2] * wv);
+                                if lit < 1.0 {
+                                    // Shadow takes away the sun's share.
+                                    let keep = if share >= 0.0 { share } else { sa[3] * wv };
+                                    k = 1.0 - (1.0 - keep) * (1.0 - lit);
+                                }
+                            }
+                            // And each shadowed omni/spot light's share.
+                            for (i, cube) in cubes.iter().enumerate() {
+                                let o = 4 + 4 * i;
+                                let lk = sa[o + 3] * wv;
+                                if cube.active && lk > 0.002 {
+                                    let lit = cube.light(rail_math::Vec3::new(sa[o] * wv, sa[o + 1] * wv, sa[o + 2] * wv));
+                                    k -= lk * (1.0 - lit);
+                                }
+                            }
+                            if k < 1.0 {
+                                let k = k.max(0.0);
                                 r *= k;
                                 g *= k;
                                 b *= k;
@@ -271,6 +317,12 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
                                 g *= vis.dim;
                                 b *= vis.dim;
                             }
+                        }
+                        if hfog {
+                            let f = (a[9] * wv).clamp(0.0, 1.0);
+                            r += (hr - r) * f;
+                            g += (hg - g) * f;
+                            b += (hb - b) * f;
                         }
                         if FOG {
                             let f = ((wv - p.fog_start) * inv_fog).clamp(0.0, 1.0);
@@ -291,13 +343,13 @@ fn raster_tri<const FOG: bool, const VISION: bool, const TEX: bool, const SHADOW
                 a[k] += dx[k];
             }
             if SHADOW {
-                for k in 0..4 {
+                for k in 0..ns {
                     sa[k] += sdx[k];
                 }
             }
         }
         if SHADOW {
-            for k in 0..4 {
+            for k in 0..ns {
                 srow[k] += sdy[k];
             }
         }
@@ -376,6 +428,91 @@ mod tests {
         r.draw_mesh(&cube, &Mat4::translation(Vec3::new(0.0, 2.5, 0.0)), Vec3::ONE, Shading::Flat);
         r.flush(&mut fb);
         fb
+    }
+
+    #[test]
+    fn lightmapped_surfaces_show_the_baked_light_and_moving_shadows_take_the_sun_share() {
+        use rail_render::{Image, Surface, TextureStore};
+        use std::sync::Arc;
+        let (w, h) = (160, 120);
+        let mut fb = Framebuffer::new(w, h, 3);
+        let mut r = Renderer::new(RendererConfig::default());
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 8.0, 8.0), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, w as f32 / h as f32, 0.1, 100.0);
+        r.light_dir = Vec3::Y;
+        r.light_color = Vec3::splat(0.8);
+        r.ambient = Vec3::splat(0.2);
+        r.shadow = Some(crate::shadow::ShadowSettings { size: 512, distance: 30.0 });
+        // Baked light 0.8 everywhere (stored as 0.4). Left half: the bake
+        // saw no sun there (all of it stays in shadow); right half: a
+        // quarter of it is not the sun's.
+        let mut img = Image::new(2, 1, 0);
+        img.px[0] = 0xff66_6666;
+        img.px[1] = (160u32 << 24) | 0x0066_6666;
+        let mut store = TextureStore::new();
+        let tex = store.add(img);
+        r.set_textures(Some(Arc::new(store)));
+        r.begin_frame(&view, &proj, params(w, h));
+        let ground = Mesh::grid(20.0, 20.0, 4, 4, Vec3::splat(0.3));
+        r.draw_mesh_surface(&ground, &Mat4::IDENTITY, Vec3::ONE, Shading::Baked, &Surface { texture: Some(tex), ..Surface::PLAIN });
+        // A moving box overhead (not baked) casts a sun shadow on it.
+        r.draw_mesh(&Mesh::color_cube(1.0), &Mat4::translation(Vec3::new(0.0, 2.5, 0.0)), Vec3::ONE, Shading::Flat);
+        r.flush(&mut fb);
+        let at = |p: Vec3| {
+            let c = (proj * view).mul_vec4(p.extend(1.0));
+            let (x, y) = (((c.x / c.w * 0.5 + 0.5) * w as f32) as usize, ((0.5 - c.y / c.w * 0.5) * h as f32) as usize);
+            (fb.pixel(x, y) >> 8) & 255
+        };
+        // In the open: the baked light, both halves (0.4 × 2 = 0.8 → 204).
+        assert!((at(Vec3::new(-6.0, 0.0, 4.0)) as i32 - 204).abs() <= 3, "{}", at(Vec3::new(-6.0, 0.0, 4.0)));
+        assert!((at(Vec3::new(6.0, 0.0, 4.0)) as i32 - 204).abs() <= 3, "{}", at(Vec3::new(6.0, 0.0, 4.0)));
+        // In the box's shadow: the left half keeps everything (the bake had
+        // no sun there), the right keeps its quarter.
+        assert!((at(Vec3::new(-0.5, 0.0, 0.0)) as i32 - 204).abs() <= 3, "{}", at(Vec3::new(-0.5, 0.0, 0.0)));
+        let right = at(Vec3::new(0.5, 0.0, 0.0)) as i32;
+        assert!((right - 51).abs() <= 8, "a quarter of 204: {right}");
+    }
+
+    /// Ground and a box 2.5 m up, lit only by one omni or spot light
+    /// 5 m up (with Shadow on); green of the ground under the box and
+    /// 3 m beside it.
+    fn light_shadow_scene(spot: bool, on: bool) -> (u32, u32) {
+        let (w, h) = (160, 120);
+        let mut fb = Framebuffer::new(w, h, 3);
+        let mut r = Renderer::new(RendererConfig::default());
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 8.0, 8.0), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, w as f32 / h as f32, 0.1, 100.0);
+        r.light_color = Vec3::ZERO;
+        r.ambient = Vec3::splat(0.1);
+        r.light_shadows = on;
+        let pos = Vec3::new(0.0, 5.0, 0.0);
+        let l = if spot { rail_render::LocalLight::spot(pos, -Vec3::Y, Vec3::splat(2.0), 15.0, 50.0) } else { rail_render::LocalLight::omni(pos, Vec3::splat(2.0), 15.0) };
+        r.local_lights.push(rail_render::LocalLight { shadow: true, ..l }, Vec3::ZERO);
+        // Three frames: the cube is redrawn every second one, and the last
+        // uses the one kept from the frame before.
+        for _ in 0..3 {
+            r.begin_frame(&view, &proj, params(w, h));
+            r.draw_mesh(&Mesh::grid(20.0, 20.0, 8, 8, Vec3::ONE), &Mat4::IDENTITY, Vec3::ONE, Shading::Flat);
+            r.draw_mesh(&Mesh::color_cube(0.5), &Mat4::translation(Vec3::new(0.0, 2.5, 0.0)), Vec3::ONE, Shading::Flat);
+            r.flush(&mut fb);
+        }
+        let at = |p: Vec3| {
+            let c = (proj * view).mul_vec4(p.extend(1.0));
+            let (x, y) = (((c.x / c.w * 0.5 + 0.5) * w as f32) as usize, ((0.5 - c.y / c.w * 0.5) * h as f32) as usize);
+            (fb.pixel(x, y) >> 8) & 255
+        };
+        (at(Vec3::new(0.0, 0.0, 0.3)), at(Vec3::new(3.0, 0.0, 0.3)))
+    }
+
+    #[test]
+    fn omni_and_spot_lights_cast_shadows_when_asked() {
+        for spot in [false, true] {
+            let (under, beside) = light_shadow_scene(spot, true);
+            assert!(under < 50 && beside > 120, "spot {spot}: under {under}, beside {beside}");
+            // Off (the default): the box casts none from the light.
+            let (under, beside) = light_shadow_scene(spot, false);
+            assert!(under > beside, "spot {spot}: under {under}, beside {beside}");
+        }
     }
 
     #[test]
@@ -568,6 +705,97 @@ mod tests {
         let metal = center(&mut r, &mut fb, Surface { roughness: 0.1, metallic: 1.0, ..Surface::PLAIN });
         assert!(shiny > matte + 40, "highlight: {matte} -> {shiny}");
         assert!(metal < shiny, "metal: darker diffuse, highlight tinted by the color: {metal} vs {shiny}");
+    }
+
+    #[test]
+    fn normal_maps_light_the_pixels_facing_the_sun() {
+        use rail_render::{Image, Surface, TextureStore};
+        let mut quad = Mesh::new();
+        quad.push_quad(Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0), Vec3::ONE);
+        let (mut fb, mut r, _, _) = setup(32, 32);
+        let p = params(32, 32);
+        let mut store = TextureStore::new();
+        let white = store.add(Image::new(2, 2, 0xffff_ffff));
+        // Tilted toward +x (red high), and toward -x.
+        let east = store.add(Image::new(2, 2, 0xffe0_80b0));
+        let west = store.add(Image::new(2, 2, 0xff20_80b0));
+        r.set_textures(Some(std::sync::Arc::new(store)));
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 1.0, 0.05, 100.0);
+        r.light_dir = Vec3::new(0.8, 0.0, 0.6);
+        r.ambient = Vec3::splat(0.1);
+        let center = |r: &mut Renderer, fb: &mut Framebuffer, s: Surface| {
+            r.begin_frame(&view, &proj, p);
+            r.draw_mesh_surface(&quad, &Mat4::IDENTITY, Vec3::splat(0.6), Shading::Flat, &s);
+            r.flush(fb);
+            fb.pixel(16, 16) & 0xff
+        };
+        let flat = center(&mut r, &mut fb, Surface { texture: Some(white), ..Surface::PLAIN });
+        let toward = center(&mut r, &mut fb, Surface { texture: Some(white), normal_texture: Some(east), ..Surface::PLAIN });
+        let away = center(&mut r, &mut fb, Surface { texture: Some(white), normal_texture: Some(west), ..Surface::PLAIN });
+        let off = center(&mut r, &mut fb, Surface { texture: Some(white), normal_texture: Some(east), normal_scale: 0.0, ..Surface::PLAIN });
+        assert!(toward > flat + 15 && away + 15 < flat, "{away} < {flat} < {toward}");
+        assert_eq!(off, flat, "strength 0: flat");
+        // Untextured surfaces ignore it (no coordinates are stepped).
+        let plain = center(&mut r, &mut fb, Surface { normal_texture: Some(east), ..Surface::PLAIN });
+        assert_eq!(plain, center(&mut r, &mut fb, Surface::PLAIN));
+    }
+
+    #[test]
+    fn height_fog_hides_far_ground_and_the_horizon() {
+        use rail_render::HeightFog;
+        let (mut fb, mut r, _, _) = setup(64, 64);
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -10.0), Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 1.0, 0.1, 500.0);
+        let sky = crate::sky::SkyDraw::new(rail_render::SkyKind::Gradient { top: Vec3::new(0.0, 0.0, 1.0), horizon: Vec3::new(0.0, 0.0, 1.0), ground: Vec3::new(0.0, 0.0, 1.0) }, 1.0, &view, &proj, Vec3::Y, Vec3::ONE, 0.0);
+        let fog = HeightFog { color: Vec3::new(0.0, 1.0, 0.0), density: 0.08, height: 0.0, falloff: 0.5, start: 1.0, sun_scatter: 0.0, volumetric: 0.0 };
+        let p = FrameParams { sky: Some(sky), height_fog: fog, ..params(64, 64) };
+        r.begin_frame(&view, &proj, p);
+        // A red wall near on the left, a big one 80 m away on the right.
+        let near = Mesh::cuboid(Vec3::new(0.3, 0.3, 0.1), Vec3::new(1.0, 0.0, 0.0));
+        let far = Mesh::cuboid(Vec3::new(30.0, 5.0, 0.5), Vec3::new(1.0, 0.0, 0.0));
+        r.draw_mesh(&near, &Mat4::translation(Vec3::new(-0.75, 1.0, -2.0)), Vec3::ONE, Shading::Unlit);
+        r.draw_mesh(&far, &Mat4::translation(Vec3::new(30.0, 1.0, -80.0)), Vec3::ONE, Shading::Unlit);
+        r.flush(&mut fb);
+        let c = |x: usize, y: usize| { let p = fb.pixel(x, y); [(p >> 16) & 255, (p >> 8) & 255, p & 255] };
+        let (n, f, hz, up) = (c(10, 32), c(56, 33), c(32, 32), c(32, 2));
+        assert!(n[0] > 150 && n[1] < 100, "near stays red: {n:?}");
+        assert!(f[1] > 150 && f[0] < 100, "far is in the fog: {f:?}");
+        assert!(hz[1] > 200 && hz[2] < 60, "the horizon is fog: {hz:?}");
+        assert!(up[2] > up[1], "up: more sky: {up:?}");
+    }
+
+    #[test]
+    fn double_sided_and_wind() {
+        use rail_render::Surface;
+        // Inside a box: its faces point away, so only a double-sided one shows.
+        let (mut fb, mut r, _, proj) = setup(32, 32);
+        let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let room = Mesh::cuboid(Vec3::splat(2.0), Vec3::new(1.0, 0.0, 0.0));
+        for (two, seen) in [(false, false), (true, true)] {
+            r.begin_frame(&view, &proj, params(32, 32));
+            r.draw_mesh_surface(&room, &Mat4::IDENTITY, Vec3::ONE, Shading::Unlit, &Surface { double_sided: two, ..Surface::PLAIN });
+            r.flush(&mut fb);
+            assert_eq!(fb.pixel(16, 16) != 0, seen, "double-sided {two}");
+        }
+        // A pole: wind blowing toward -X moves its top left, the bottom stays.
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 1.0, 4.0), Vec3::new(0.0, 1.0, 0.0), Vec3::Y);
+        let pole = Mesh::cuboid(Vec3::new(0.1, 1.0, 0.1), Vec3::new(1.0, 0.0, 0.0));
+        let red_middle = |fb: &Framebuffer, y: usize| {
+            let xs: Vec<usize> = (0..64).filter(|&x| (fb.pixel(x, y) >> 16) & 255 > 128).collect();
+            xs.iter().sum::<usize>() as f32 / xs.len().max(1) as f32
+        };
+        let mut at = [[0.0; 2]; 2];
+        for (k, strength) in [0.0, 2.0].into_iter().enumerate() {
+            let (mut fb, mut r, _, proj) = setup(64, 64);
+            let p = FrameParams { wind: rail_render::Wind { direction: 90.0, strength, speed: 1.0 }, time: 0.0, ..params(64, 64) };
+            r.begin_frame(&view, &proj, p);
+            r.draw_mesh_surface(&pole, &Mat4::translation(Vec3::new(0.0, 1.0, 0.0)), Vec3::ONE, Shading::Unlit, &Surface { wind: 1.0, ..Surface::PLAIN });
+            r.flush(&mut fb);
+            at[k] = [red_middle(&fb, 20), red_middle(&fb, 50)];
+        }
+        assert!(at[1][0] < at[0][0] - 4.0, "the top sways: {at:?}");
+        assert!((at[1][1] - at[0][1]).abs() < (at[1][0] - at[0][0]).abs() / 4.0, "the bottom stays: {at:?}");
     }
 
     #[test]

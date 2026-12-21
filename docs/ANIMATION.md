@@ -83,6 +83,23 @@ func _on_done(name):
 These work on the Animator itself or on its parent. The Animator emits
 `animation_finished(name)` when an animation that does not loop ends.
 
+### Bones from scripts
+
+A MeshInstance3D that shows a skinned model can turn and scale its bones
+on top of whatever the animation does, every frame until changed:
+
+```
+$Model.set_bone_rotation("chest", Vec3(pitch * 0.5, deg_to_rad(-25), 0))
+$Model.set_bone_scale("head", 0.0001)   # hide the head (a first-person view)
+$Model.set_bone_rotation("chest", Vec3(0, 0, 0))   # back to the animation alone
+$Model.set_bone_scale("head", 1)
+```
+
+The rotation is in radians, x / y / z like a node's `rotation` (y, then x,
+then z), in the space of the bone's parent; it is added after the
+animation and before SkeletonIK3D, so hands still reach their targets.
+The bones below come along. `set_bone_scale` takes a number or a Vec3.
+
 ## AnimationTree
 
 An **AnimationTree** node runs a tree file (`.rtree`) on the nodes around it.
@@ -217,6 +234,26 @@ model's own, it is fitted to it when it starts (once per clip and model):
   model's own lengths (their position and scale keys are left out);
 - bones the model does not have are skipped; model bones the clip does not
   move stay at rest.
+
+When names do not match (a "Bip01 L UpperArm" model playing Mixamo
+clips), write a **bone map**: a text file next to the model, with the
+model's name and `.bonemap` (`models/soldier.glb` → `models/soldier.bonemap`).
+One line per bone, the clip's bone name, `=`, the model's bone name:
+
+```
+# Mixamo clips on this model
+mixamorig:Hips = Bip01 Pelvis
+mixamorig:Spine = Bip01 Spine
+mixamorig:LeftArm = Bip01 L UpperArm
+mixamorig:LeftForeArm = Bip01 L Forearm
+mixamorig:LeftHand = Bip01 L Hand
+```
+
+The map is checked first (the loose matching above applies to its names
+too: `LeftArm = ...` covers "mixamorig:LeftArm"); bones it does not list
+are matched by name as before. A model bone name that does not exist
+stops the scene from loading with a message naming it. The game picks up
+changes to the file while it runs.
 
 Both skeletons should stand in the same rest pose (both in a T-pose, or
 both in an A-pose) for the best fit. Root motion works as usual: set it to

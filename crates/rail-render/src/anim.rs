@@ -61,6 +61,30 @@ pub struct Bone {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Skeleton {
     pub bones: Vec<Bone>,
+    /// Bone names of other skeletons that mean a bone of this one (from a
+    /// `.bonemap` file): checked first when clips are fitted to it.
+    pub map: Vec<(String, usize)>,
+}
+
+/// Lines `other_bone = my_bone` (`#` starts a comment) of a `.bonemap`
+/// file. (Not `:`: bone names such as `mixamorig:Hips` have one.)
+pub fn parse_bone_map(src: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (n, line) in src.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((a, b)) = line.split_once('=') else {
+            return Err(format!("line {}: write `their_bone = my_bone`", n + 1));
+        };
+        let (a, b) = (a.trim().trim_matches('"'), b.trim().trim_matches('"'));
+        if a.is_empty() || b.is_empty() {
+            return Err(format!("line {}: a bone name is missing", n + 1));
+        }
+        out.push((a.to_string(), b.to_string()));
+    }
+    Ok(out)
 }
 
 /// One local transform per bone.
@@ -70,6 +94,18 @@ pub struct Pose {
 }
 
 impl Skeleton {
+    /// Use a bone map (`parse_bone_map`); errors name bones this skeleton
+    /// does not have.
+    pub fn set_map(&mut self, pairs: &[(String, String)]) -> Result<(), String> {
+        let mut map = Vec::with_capacity(pairs.len());
+        for (theirs, mine) in pairs {
+            let i = self.find(mine).ok_or_else(|| format!("no bone \"{mine}\" in this model (for \"{theirs}\")"))?;
+            map.push((theirs.clone(), i));
+        }
+        self.map = map;
+        Ok(())
+    }
+
     pub fn find(&self, name: &str) -> Option<usize> {
         self.bones.iter().position(|b| b.name == name)
     }
@@ -195,7 +231,8 @@ pub fn skin_mesh(src: &Mesh, palette: &[Mat4], out: &mut Mesh) {
         return;
     }
     let zero = Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO);
-    for ((o, v), sw) in out.vertices.iter_mut().zip(&src.vertices).zip(&src.skin) {
+    let tangents = src.tangents.len() == src.vertices.len() && out.tangents.len() == src.vertices.len();
+    for (vi, ((o, v), sw)) in out.vertices.iter_mut().zip(&src.vertices).zip(&src.skin).enumerate() {
         let mut m = zero;
         let mut total = 0.0;
         for k in 0..4 {
@@ -212,6 +249,9 @@ pub fn skin_mesh(src: &Mesh, palette: &[Mat4], out: &mut Mesh) {
         }
         if total <= 0.0 {
             *o = *v;
+            if tangents {
+                out.tangents[vi] = src.tangents[vi];
+            }
             continue;
         }
         if (total - 1.0).abs() > 1e-3 {
@@ -221,6 +261,11 @@ pub fn skin_mesh(src: &Mesh, palette: &[Mat4], out: &mut Mesh) {
         }
         o.pos = m.transform_point(v.pos);
         o.normal = m.transform_vector(v.normal).normalize_or_zero();
+        if tangents {
+            let t = src.tangents[vi];
+            let d = m.transform_vector(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+            out.tangents[vi] = Vec4::new(d.x, d.y, d.z, t.w);
+        }
     }
     out.recompute_bounds();
 }
@@ -458,10 +503,119 @@ impl Clip {
     }
 }
 
+impl Skeleton {
+    /// `bone` and every bone below it, by index (true = in).
+    pub fn branch(&self, bone: usize) -> Vec<bool> {
+        let mut inside = vec![false; self.bones.len()];
+        if bone >= inside.len() {
+            return inside;
+        }
+        inside[bone] = true;
+        // Parents always come first: one pass marks the whole branch.
+        for i in bone + 1..self.bones.len() {
+            if let Some(p) = self.bones[i].parent {
+                if p < i && inside[p] {
+                    inside[i] = true;
+                }
+            }
+        }
+        inside
+    }
+}
+
+/// The part of a skinned mesh that a set of bones moves, as a plain mesh:
+/// the triangles whose three corners are mostly weighted to bones in
+/// `inside` (by bone index), taken from `posed` (the mesh as it is posed
+/// now, same vertices as the skinned one). Surfaces (materials) are kept;
+/// the result has no bone weights and keeps `posed`'s space. None when no
+/// triangle belongs to the part.
+pub fn split_part(posed: &Mesh, skin: &[SkinWeights], inside: &[bool]) -> Option<Mesh> {
+    if skin.len() != posed.vertices.len() {
+        return None;
+    }
+    let main = |v: u32| {
+        let w = &skin[v as usize];
+        let mut best = 0;
+        for k in 1..4 {
+            if w.weights[k] > w.weights[best] {
+                best = k;
+            }
+        }
+        inside.get(w.joints[best] as usize).copied().unwrap_or(false)
+    };
+    let whole = [crate::mesh::SubMesh { range: crate::IndexRange { first: 0, count: posed.indices.len() as u32 }, material: None }];
+    let surfaces: &[crate::mesh::SubMesh] = if posed.surfaces.is_empty() { &whole } else { &posed.surfaces };
+    let mut out = Mesh::new();
+    let mut remap = vec![u32::MAX; posed.vertices.len()];
+    for sub in surfaces {
+        let first = out.indices.len() as u32;
+        let (a, b) = (sub.range.first as usize, (sub.range.first + sub.range.count) as usize);
+        for tri in posed.indices[a.min(posed.indices.len())..b.min(posed.indices.len())].chunks_exact(3) {
+            if !tri.iter().all(|&v| main(v)) {
+                continue;
+            }
+            for &v in tri {
+                if remap[v as usize] == u32::MAX {
+                    remap[v as usize] = out.vertices.len() as u32;
+                    out.vertices.push(posed.vertices[v as usize]);
+                    if let Some(t) = posed.tangents.get(v as usize) {
+                        out.tangents.push(*t);
+                    }
+                }
+                out.indices.push(remap[v as usize]);
+            }
+        }
+        let count = out.indices.len() as u32 - first;
+        if count > 0 && !posed.surfaces.is_empty() {
+            out.surfaces.push(crate::mesh::SubMesh { range: crate::IndexRange { first, count }, material: sub.material });
+        }
+    }
+    if out.indices.is_empty() {
+        return None;
+    }
+    if out.tangents.len() != out.vertices.len() {
+        out.tangents.clear();
+    }
+    Some(out.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::Vertex;
+
+    #[test]
+    fn a_branch_splits_off_with_its_materials() {
+        // Three bones in a chain (0 → 1 → 2) and a fourth beside (0 → 3);
+        // a quad per bone, the first two quads one material, the rest another.
+        let bone = |name: &str, parent: Option<usize>| Bone { name: name.into(), parent, rest: Trs::IDENTITY, inverse_bind: Mat4::IDENTITY, pre: Mat4::IDENTITY };
+        let sk = Skeleton { bones: vec![bone("hips", None), bone("thigh", Some(0)), bone("shin", Some(1)), bone("arm", Some(0))], map: Vec::new() };
+        assert_eq!(sk.branch(1), [false, true, true, false]);
+        assert_eq!(sk.branch(9), [false; 4]);
+        let mut m = Mesh::new();
+        let mut skin = Vec::new();
+        for b in 0..4u16 {
+            let y = b as f32;
+            m.push_quad(Vec3::new(0.0, y, 0.0), Vec3::new(1.0, y, 0.0), Vec3::new(1.0, y + 1.0, 0.0), Vec3::new(0.0, y + 1.0, 0.0), Vec3::ONE);
+            for _ in 0..4 {
+                // Mostly this bone, a little of the hips.
+                skin.push(SkinWeights { joints: [b, 0, 0, 0], weights: [0.7, 0.3, 0.0, 0.0] });
+            }
+        }
+        m.surfaces = vec![
+            crate::mesh::SubMesh { range: crate::IndexRange { first: 0, count: 12 }, material: Some(crate::MaterialHandle(1)) },
+            crate::mesh::SubMesh { range: crate::IndexRange { first: 12, count: 12 }, material: Some(crate::MaterialHandle(2)) },
+        ];
+        let part = split_part(&m, &skin, &sk.branch(1)).expect("the leg");
+        assert_eq!((part.vertices.len(), part.indices.len()), (8, 12), "two quads: thigh and shin");
+        assert!(part.vertices.iter().all(|v| v.pos.y >= 1.0 && v.pos.y <= 3.0));
+        assert!(part.skin.is_empty());
+        let mats: Vec<_> = part.surfaces.iter().map(|s| (s.range.count, s.material)).collect();
+        assert_eq!(mats, [(6, Some(crate::MaterialHandle(1))), (6, Some(crate::MaterialHandle(2)))]);
+        assert!(part.indices.iter().all(|&i| (i as usize) < part.vertices.len()));
+        assert!(split_part(&m, &skin, &[false; 4]).is_none());
+        assert!(split_part(&m, &skin[..3], &sk.branch(1)).is_none(), "weights must match the vertices");
+    }
 
     fn two_bones() -> Skeleton {
         // Root at the origin, child 1 m up; bind pose = rest pose.
@@ -471,6 +625,7 @@ mod tests {
                 Bone { name: "root".into(), parent: None, rest: Trs::IDENTITY, inverse_bind: Mat4::IDENTITY, pre: Mat4::IDENTITY },
                 Bone { name: "tip".into(), parent: Some(0), rest: rest1, inverse_bind: rest1.to_mat4().inverse(), pre: Mat4::IDENTITY },
             ],
+            map: Vec::new(),
         }
     }
 
@@ -582,7 +737,7 @@ mod tests {
         clip.apply(&binding, 9.0, &mut pose);
         assert!(pose.local[1].r.dot(q1).abs() > 0.9999);
         assert_eq!(pose.local[1].t, Vec3::new(0.0, 1.0, 0.0));
-        let bad = Skeleton { bones: vec![Bone { parent: Some(0), ..skel.bones[0].clone() }] };
+        let bad = Skeleton { bones: vec![Bone { parent: Some(0), ..skel.bones[0].clone() }], map: Vec::new() };
         assert!(bad.validate().is_err());
     }
 }
@@ -616,7 +771,7 @@ mod ik_tests {
 
     fn arm() -> Skeleton {
         let bone = |name: &str, parent: Option<usize>, t: Vec3| Bone { name: name.into(), parent, rest: Trs { t, r: Quat::IDENTITY, s: Vec3::ONE }, inverse_bind: Mat4::IDENTITY, pre: Mat4::IDENTITY };
-        Skeleton { bones: vec![bone("shoulder", None, Vec3::new(0.0, 1.5, 0.0)), bone("elbow", Some(0), Vec3::new(0.3, 0.0, 0.0)), bone("hand", Some(1), Vec3::new(0.3, 0.0, 0.0))] }
+        Skeleton { bones: vec![bone("shoulder", None, Vec3::new(0.0, 1.5, 0.0)), bone("elbow", Some(0), Vec3::new(0.3, 0.0, 0.0)), bone("hand", Some(1), Vec3::new(0.3, 0.0, 0.0))], map: Vec::new() }
     }
 
     #[test]
@@ -659,10 +814,19 @@ pub fn bone_key(name: &str) -> String {
 
 /// The bone of `sk` called `name`, or with the same `bone_key`.
 pub fn match_bone(sk: &Skeleton, name: &str) -> Option<usize> {
+    // The skeleton's own bone map first (exact, then loose).
+    if let Some((_, i)) = sk.map.iter().find(|(n, _)| n == name) {
+        return Some(*i);
+    }
+    let key = bone_key(name);
+    if !key.is_empty() {
+        if let Some((_, i)) = sk.map.iter().find(|(n, _)| bone_key(n) == key) {
+            return Some(*i);
+        }
+    }
     if let Some(i) = sk.find(name) {
         return Some(i);
     }
-    let key = bone_key(name);
     if key.is_empty() {
         return None;
     }
@@ -759,9 +923,9 @@ mod retarget_tests {
     fn clips_move_other_skeletons_the_same_way_in_the_world() {
         // Source: hips 1 up, an arm along +x. Target: bigger (hips 2 up),
         // other names, and its arm bone's own axes turned (rest rotation).
-        let src = Skeleton { bones: vec![bone("mixamorig:Hips", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), bone("mixamorig:LeftArm", Some(0), Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY), bone("mixamorig:LeftHand", Some(1), Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY)] };
+        let src = Skeleton { bones: vec![bone("mixamorig:Hips", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), bone("mixamorig:LeftArm", Some(0), Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY), bone("mixamorig:LeftHand", Some(1), Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY)], map: Vec::new() };
         let turn = Quat::from_axis_angle(Vec3::Z, -std::f32::consts::FRAC_PI_2);
-        let dst = Skeleton { bones: vec![bone("Hips", None, Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY), bone("Left_Arm", Some(0), Vec3::new(0.4, 0.0, 0.0), turn), bone("LeftHand", Some(1), Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY)] };
+        let dst = Skeleton { bones: vec![bone("Hips", None, Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY), bone("Left_Arm", Some(0), Vec3::new(0.4, 0.0, 0.0), turn), bone("LeftHand", Some(1), Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY)], map: Vec::new() };
         assert_eq!(bone_key("mixamorig:Left_Arm"), "leftarm");
         assert_eq!(match_bone(&dst, "mixamorig:LeftArm"), Some(1));
         // The arm swings down 90° (about -z in the world); the hips move 0.5 forward.
@@ -800,5 +964,32 @@ mod retarget_tests {
         assert!((dir - Vec3::new(0.0, -1.0, 0.0)).length() < 1e-4, "{dir:?}");
         // The same skeleton: nothing to do.
         assert!(retarget_clip(&clip, &src, &src.clone()).is_none());
+    }
+
+    #[test]
+    fn a_bone_map_matches_bones_names_cannot() {
+        let src = Skeleton { bones: vec![bone("mixamorig:Hips", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), bone("mixamorig:LeftArm", Some(0), Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY)], map: Vec::new() };
+        let mut dst = Skeleton { bones: vec![bone("Bip01 Pelvis", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), bone("Bip01 L UpperArm", Some(0), Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY)], map: Vec::new() };
+        assert_eq!(match_bone(&dst, "mixamorig:LeftArm"), None, "names alone do not match");
+        let pairs = parse_bone_map("# mixamo -> this model\nmixamorig:Hips = Bip01 Pelvis\n  mixamorig:LeftArm = \"Bip01 L UpperArm\"  # arm\n\n").unwrap();
+        assert_eq!(pairs.len(), 2);
+        dst.set_map(&pairs).unwrap();
+        assert_eq!(match_bone(&dst, "mixamorig:LeftArm"), Some(1));
+        assert_eq!(match_bone(&dst, "LeftArm"), Some(1), "loose names too");
+        let q = Quat::from_axis_angle(Vec3::Z, 0.5);
+        let clip = Clip {
+            name: "Wave".into(),
+            length: 1.0,
+            looping: true,
+            tracks: vec![Track { target: "mixamorig:LeftArm".into(), prop: TrackProp::Rotation, interp: Interp::Linear, times: vec![0.0], values: vec![Vec4::new(q.x, q.y, q.z, q.w)] }],
+            events: Vec::new(),
+            source: None,
+        };
+        let fit = retarget_clip(&clip, &src, &dst).unwrap();
+        assert_eq!(fit.tracks.len(), 1);
+        assert_eq!(fit.tracks[0].target, "Bip01 L UpperArm");
+        // Errors: no `=`, and a bone the model does not have.
+        assert!(parse_bone_map("Hips Pelvis").unwrap_err().contains("line 1"));
+        assert!(dst.set_map(&[("a".into(), "Nope".into())]).unwrap_err().contains("Nope"));
     }
 }

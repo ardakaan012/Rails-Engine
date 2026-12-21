@@ -759,7 +759,7 @@ impl EditorApp {
                     }
                     return;
                 }
-                match crate::play::GameProcess::start(&path, &self.scene.base, self.show_fps, self.show_collisions) {
+                match crate::play::GameProcess::start(&path, &self.scene.base, self.show_fps, self.show_collisions, self.dbg.address()) {
                     Ok(g) => {
                         self.game = Some(g);
                         self.play = PlayState::Playing;
@@ -838,7 +838,13 @@ impl EditorApp {
         }
         let mut lines = Vec::new();
         g.step(ctx, &mut lines);
+        let quit = g.take_quit();
         self.game_lines(lines);
+        if quit {
+            self.log("The game called Game.quit().");
+            self.stop();
+            return;
+        }
         if self.play == PlayState::Paused {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else {
@@ -1015,6 +1021,25 @@ impl eframe::App for EditorApp {
             ctx.request_repaint();
         }
         // Particles play in the 3D and 2D views (while one is shown).
+        if matches!(self.workspace, Workspace::ThreeD) {
+            self.scene.prepare_cards();
+            self.scene.place_path_follows();
+            if self.scene.preview_ik() {
+                ctx.request_repaint();
+            }
+        }
+        // LightmapGI: a bake that finished shows up; one running is redrawn.
+        let baking = self.scene.lightmaps.job.is_some();
+        if self.scene.poll_lightmaps() {
+            ctx.request_repaint();
+        }
+        if baking {
+            if self.scene.lightmaps.job.is_none() {
+                let msg = self.scene.lightmaps.status.clone();
+                self.log(msg);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if matches!(self.workspace, Workspace::ThreeD | Workspace::TwoD) && self.scene.step_particle_preview(dt.min(0.1) as f32) {
             ctx.request_repaint();
         }

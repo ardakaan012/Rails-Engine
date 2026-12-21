@@ -246,6 +246,30 @@ pub struct Exported {
     pub zip: Option<PathBuf>,
     pub files: usize,
     pub bytes: u64,
+    /// Things that did not stop the export but are worth telling (e.g. the
+    /// icon could not be put into the program).
+    pub warnings: Vec<String>,
+}
+
+/// The runner with the project's icon (`project.rail` `icon`) put into it,
+/// for Windows programs. Returns the runner unchanged (and why) when the
+/// project has no icon or it cannot be used.
+pub fn with_project_icon(project: &Path, platform: Platform, exe: Vec<u8>) -> (Vec<u8>, Option<String>) {
+    if platform != Platform::Windows {
+        return (exe, None);
+    }
+    let Some(icon) = project_field(project, "icon").filter(|s| !s.is_empty()) else {
+        return (exe, None);
+    };
+    let path = project.join(&icon);
+    let img = match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|d| rail_assets::png::decode(&d)) {
+        Ok(img) => img,
+        Err(e) => return (exe, Some(format!("the icon {icon} could not be read ({e}); the program keeps the default icon"))),
+    };
+    match rail_assets::exe_icon::set_exe_icon(&exe, &img) {
+        Ok(out) => (out, None),
+        Err(e) => (exe, Some(format!("the icon could not be put into the program ({e})"))),
+    }
 }
 
 /// Export `project` with `preset`, using the runner program at `runner`.
@@ -262,6 +286,9 @@ pub fn export(project: &Path, preset: &Preset, runner: &Path) -> Result<Exported
     let files = game_files(project, Some(&out));
     let program_name = format!("{name}{}", preset.platform.exe_suffix());
     let mut zip_entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut warnings = Vec::new();
+    let (exe, icon_note) = with_project_icon(project, preset.platform, exe);
+    warnings.extend(icon_note);
     let program = match preset.layout {
         Layout::SingleFile => {
             let mut data = Vec::with_capacity(files.len());
@@ -310,7 +337,7 @@ pub fn export(project: &Path, preset: &Preset, runner: &Path) -> Result<Exported
         Some(path)
     };
     let bytes = std::fs::metadata(&program).map(|m| m.len()).unwrap_or(0);
-    Ok(Exported { program, zip, files: files.len(), bytes })
+    Ok(Exported { program, zip, files: files.len(), bytes, warnings })
 }
 
 #[cfg(unix)]
@@ -362,6 +389,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("native/src")).unwrap();
         std::fs::write(dir.join("native/Cargo.toml"), "[package]\nname = \"g\"").unwrap();
         std::fs::write(dir.join("native/src/main.rs"), "fn main() {}").unwrap();
+        // A sound with import settings: both go into the game.
+        std::fs::create_dir_all(dir.join("sfx")).unwrap();
+        std::fs::write(dir.join("sfx/shot.wav"), b"RIFF").unwrap();
+        let shot = rail_audio::SoundImport { gain_db: -3.0, mono: true, ..rail_audio::SoundImport::DEFAULT };
+        rail_scene::library::write_sound_import(&dir.join(rail_scene::library::sound_import_path("sfx/shot.wav")), &shot).unwrap();
         let runner = dir.parent().unwrap().join("fake-runner");
         std::fs::write(&runner, b"MZ runner program").unwrap();
         let mut p = Preset::new(Platform::Linux, "My Game");
@@ -373,6 +405,8 @@ mod tests {
         let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
         assert!(names.contains(&"project.rail") && names.contains(&"main.rscn") && names.contains(&"scripts/a.rail"), "{names:?}");
         assert!(!names.iter().any(|n| n.starts_with('.') || n.starts_with("export") || n.starts_with("native")), "{names:?}");
+        let settings = files.iter().find(|f| f.0 == "sfx/shot.wav.import").map(|f| String::from_utf8_lossy(&f.1).into_owned());
+        assert!(names.contains(&"sfx/shot.wav") && settings.as_deref().is_some_and(|s| rail_scene::library::parse_sound_import(s).is_ok_and(|i| i.mono && i.gain_db == -3.0)), "{names:?} {settings:?}");
         assert!(e.zip.is_some(), "Linux games also come as a zip (keeps the program executable)");
         // Exporting again does not pack the first export.
         let again = export(&dir, &p, &runner).unwrap();
@@ -387,6 +421,7 @@ mod tests {
         assert_eq!(e.program, dir.join("export/win/My_Game/My_Game.exe"));
         assert_eq!(std::fs::read(&e.program).unwrap(), b"MZ runner program");
         assert!(dir.join("export/win/My_Game/scripts/a.rail").is_file());
+        assert!(dir.join("export/win/My_Game/sfx/shot.wav.import").is_file(), "the folder layout keeps the settings too");
         assert!(e.zip.as_ref().is_some_and(|z| z.is_file()));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -399,4 +434,27 @@ mod tests {
         assert!(runner_candidates(Path::new("/x/target/debug"), other)[0].to_string_lossy().contains("release"));
         assert!(runner_hint(other).contains("--target"));
     }
+
+    #[test]
+    fn windows_programs_get_the_project_icon() {
+        let dir = project("icon");
+        let px = vec![0xff20_80c0u32; 32 * 32];
+        std::fs::write(dir.join("icon.png"), rail_assets::png::encode_rgba(&px, 32, 32)).unwrap();
+        set_project_field(&dir, "icon", "icon.png").unwrap();
+        let runner = dir.parent().unwrap().join(format!("pe-runner-{}.exe", std::process::id()));
+        std::fs::write(&runner, rail_assets::exe_icon::minimal_program()).unwrap();
+        let mut p = Preset::new(Platform::Windows, "My Game");
+        p.layout = Layout::SingleFile;
+        let e = export(&dir, &p, &runner).unwrap();
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+        let game = std::fs::read(&e.program).unwrap();
+        assert_eq!(rail_assets::exe_icon::exe_icons(&game).unwrap().len(), rail_assets::exe_icon::ICON_SIZES.len());
+        assert!(rail_assets::pack::find_in_exe(&game).is_some(), "the pack still follows the program");
+        // A runner that is not a real program keeps working, with a note.
+        std::fs::write(&runner, b"MZ runner program").unwrap();
+        let e = export(&dir, &p, &runner).unwrap();
+        assert_eq!(e.warnings.len(), 1);
+        let _ = std::fs::remove_file(&runner);
+    }
+
 }

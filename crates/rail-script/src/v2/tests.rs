@@ -278,7 +278,7 @@ func ready():
 fn move_and_collide_and_raycast() {
     // The wall's box starts at x = 2.5; the cube's ends at 0.5 + x.
     let (host, tree, cube) = run(
-        "func ready():\n    print(move_and_collide(Vec3(1, 0, 0)))\n    print(move_and_collide(Vec3(5, 0, 0)))\n    var hit = raycast(Vec3(3, 5, 0), Vec3(3, -5, 0))\n    print(hit.node.name)\n    print(raycast(Vec3(0, 5, 0), Vec3(0, 6, 0)).size())\n",
+        "func ready():\n    print(move_and_collide(Vec3(1, 0, 0)))\n    print(move_and_collide(Vec3(5, 0, 0)))\n    var hit = raycast(Vec3(3, 5, 0), Vec3(3, -5, 0))\n    print(hit.node.name)\n    print(raycast(Vec3(0, 5, 0), Vec3(0, 6, 0)).size())\n    print(raycast(Vec3(3, 5, 0), Vec3(3, -5, 0), 1).size(), \" \", raycast(Vec3(3, 5, 0), Vec3(3, -5, 0), 2).size())\n",
         1,
     );
     assert!(host.errors.is_empty(), "{:?}", host.errors);
@@ -288,7 +288,8 @@ fn move_and_collide_and_raycast() {
     // Within a millimetre of touching (moves allow that much overlap, so
     // resting on floors and sliding along walls stay smooth).
     assert!((1.95..=2.0015).contains(&x), "stopped at the wall, x = {x}");
-    assert_eq!(&host.log[2..], ["[Cube] Wall", "[Cube] 0"]);
+    // With a mask only bodies are hit: the wall is a loose mesh.
+    assert_eq!(&host.log[2..], ["[Cube] Wall", "[Cube] 0", "[Cube] 0 0"]);
 }
 
 #[test]
@@ -321,6 +322,23 @@ fn physics_bodies_slide_land_and_filter_layers() {
     assert!((p.y - 0.5).abs() < 0.02, "standing on the floor: {p:?}");
     assert!((p.x - 4.25).abs() < 0.02, "through the ghost and the zone, stopped by the wall: {p:?}");
     assert!(host.log.iter().any(|l| l.ends_with("floor")));
+}
+
+#[test]
+fn shapes_switch_off_and_bodies_change_layers() {
+    use rail_scene::{Body, Shape};
+    let mut t = SceneTree::new(16);
+    let root = t.root();
+    let wall = t.add(root, "Wall", NodeKind::StaticBody { body: Body::DEFAULT }, Transform::from_pos(Vec3::new(3.0, 0.0, 0.0))).unwrap();
+    t.add(wall, "Shape", NodeKind::CollisionShape { shape: Shape::Box { half: Vec3::splat(1.0) }, flat: false, disabled: false }, Transform::default()).unwrap();
+    let eye = t.add(root, "Eye", NodeKind::Node3D, Transform::default()).unwrap();
+    t.update_transforms();
+    let mut host = ScriptHost::new();
+    let src = "func ready():\n    var w = get_node(\"../Wall\")\n    print(raycast(Vec3(0, 0, 0), Vec3(9, 0, 0), 1).size())\n    w.collision_layer = 4\n    print(w.collision_layer, \" \", w.collision_mask, \" \", raycast(Vec3(0, 0, 0), Vec3(9, 0, 0), 1).size(), \" \", raycast(Vec3(0, 0, 0), Vec3(9, 0, 0), 4).size())\n    w.get_node(\"Shape\").disabled = true\n    print(w.get_node(\"Shape\").disabled, \" \", raycast(Vec3(0, 0, 0), Vec3(9, 0, 0)).size())\n";
+    host.attach_source(eye, "eye.rail", src, Vec::new()).unwrap();
+    host.update(&mut t, 1.0 / 60.0, None);
+    assert!(host.errors.is_empty(), "{:?}", host.errors);
+    assert_eq!(host.log, ["[Eye] 3", "[Eye] 4 1 0 3", "[Eye] true 0"]);
 }
 
 /// A capsule character (radius 0.3, height 1.8) at `x`, standing height `y`.
@@ -417,7 +435,7 @@ fn characters_walk_on_mesh_colliders_and_rays_see_them() {
     t.update_transforms();
     let mut host = ScriptHost::new();
     host.bus.meshes = vec![(ground, mesh)];
-    let src = format!("{WALKER}\nfunc ray():\n    var hit = raycast(Vec3(1, 5, 0), Vec3(1, -5, 0))\n    print(hit[\"node\"] == get_parent().get_node(\"Ground\"), \" \", hit[\"normal\"], \" \", hit[\"position\"])\n");
+    let src = format!("{WALKER}\nfunc ray():\n    var hit = raycast(Vec3(1, 5, 0), Vec3(1, -5, 0))\n    print(hit[\"node\"] == get_parent().get_node(\"Ground\"), \" \", hit[\"normal\"], \" \", hit[\"position\"])\n    print(raycast(Vec3(1, 5, 0), Vec3(1, -5, 0), 1)[\"node\"] == get_parent().get_node(\"Ground\"), \" \", raycast(Vec3(1, 5, 0), Vec3(1, -5, 0), 2).size())\n");
     host.attach_source(hero, "walk.rail", &src.replace("var walk := 0.0", "var walk := 1.0"), Vec::new()).unwrap();
     for _ in 0..90 {
         host.update(&mut t, 1.0 / 60.0, None);
@@ -429,6 +447,8 @@ fn characters_walk_on_mesh_colliders_and_rays_see_them() {
     host.bus.calls.push((hero, "ray".into(), Vec::new()));
     host.update(&mut t, 1.0 / 60.0, None);
     assert!(host.log.iter().any(|l| l.ends_with("true (0.0, 1.0, 0.0) (1.0, 0.0, 0.0)")), "{:?}", &host.log[host.log.len().saturating_sub(3)..]);
+    // A mask: the ground body is on layer 1, not 2.
+    assert!(host.log.last().is_some_and(|l| l.ends_with("true 0")), "{:?}", host.log.last());
 }
 
 #[test]
@@ -547,7 +567,7 @@ fn ctx_can_be_built_by_tools() {
     let p = std::rc::Rc::new(compile_source("func ready():\n    print(\"hi\")\n").unwrap());
     let mut node = crate::V2Node::new(p, Vec::new(), "t.rail".into(), "".into());
     let (mut emitted, mut log, mut bus) = (Vec::new(), Vec::new(), api::Bus::default());
-    let mut ctx = ScriptCtx { tree: &mut tree, node: cube, time: 0.0, input: None, emitted: &mut emitted, log: &mut log, bus: &mut bus };
+    let mut ctx = ScriptCtx { tree: &mut tree, node: cube, time: 0.0, input: None, emitted: &mut emitted, log: &mut log, bus: &mut bus, world: None, spawner: None };
     node.ready(&mut ctx).unwrap();
     assert_eq!(log, ["[Cube] hi"]);
     let _ = Quat::IDENTITY;

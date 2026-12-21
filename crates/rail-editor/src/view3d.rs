@@ -38,6 +38,8 @@ pub struct View3D {
     speed_note: f32,
     /// Box selection: where the drag started (view pixels).
     box_from: Option<Pos2>,
+    /// A Path3D point being dragged: (path, point, undo key).
+    path_drag: Option<(NodeId, usize, u64)>,
     /// Draw the view on the GPU with the game's look (Editor Settings).
     pub use_gpu: bool,
     gpu_tried: bool,
@@ -71,6 +73,7 @@ impl Default for View3D {
             fly_speed: FLY_SPEED,
             speed_note: 0.0,
             box_from: None,
+            path_drag: None,
             use_gpu: true,
             gpu_tried: false,
             renderer: String::from("Software"),
@@ -94,7 +97,7 @@ fn to_pos(rect: Rect, p: (f32, f32)) -> Pos2 {
 fn node_marker(kind: &NodeKind) -> Option<&'static str> {
     match kind {
         NodeKind::Camera { .. } => Some(icons::CAMERA),
-        NodeKind::Light { .. } => Some(icons::LIGHT),
+        NodeKind::Light { .. } | NodeKind::SpotLight { .. } => Some(icons::LIGHT),
         NodeKind::WorldEnvironment { .. } => Some(icons::ENVIRONMENT),
         NodeKind::AudioSource { .. } => Some(icons::AUDIO),
         NodeKind::Animator { .. } | NodeKind::AnimationTree { .. } => Some(icons::ANIMATION),
@@ -248,6 +251,70 @@ pub fn view3d(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
         }
+        // A MultiMeshInstance3D: the box its copies are scattered in.
+        if let NodeKind::MultiMesh { extent, .. } = kind {
+            let g = app.scene.global(n);
+            let col = if app.scene.is_selected(n) { theme::accent() } else { theme::accent().gamma_multiply(0.35) };
+            let e = extent;
+            let c = |x: f32, y: f32, z: f32| g.transform_point(Vec3::new(x * e.x, y * e.y, z * e.z));
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+            for ys in [-1.0, 1.0] {
+                for i in 0..4 {
+                    let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                    if let Some((sa, sb)) = pr.segment(c(a.0, ys, a.1), c(b.0, ys, b.1)) {
+                        painter.line_segment([to_pos(rect, sa), to_pos(rect, sb)], Stroke::new(1.0_f32, col));
+                    }
+                }
+                if e.y == 0.0 {
+                    break;
+                }
+            }
+        }
+        // A Path3D: its smooth line and points (numbered when selected).
+        if let NodeKind::Path3D { closed } = kind {
+            let g = app.scene.global(n);
+            let sel = app.scene.is_selected(n);
+            let col = if sel { theme::accent() } else { theme::accent().gamma_multiply(0.5) };
+            let pts = rail_scene::path::parse_points(app.scene.tree.text(n));
+            let baked = rail_scene::BakedPath::new(&pts, closed);
+            for w in baked.points.windows(2) {
+                if let Some((sa, sb)) = pr.segment(g.transform_point(w[0]), g.transform_point(w[1])) {
+                    painter.line_segment([to_pos(rect, sa), to_pos(rect, sb)], Stroke::new(if sel { 2.0_f32 } else { 1.5 }, col));
+                }
+            }
+            for (i, p) in pts.iter().enumerate() {
+                let w = g.transform_point(*p);
+                if let Some((sa, _)) = pr.segment(w, w) {
+                    let c = to_pos(rect, sa);
+                    painter.circle_filled(c, if sel { 4.0 } else { 3.0 }, col);
+                    if sel {
+                        painter.text(c + egui::vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, i.to_string(), egui::FontId::proportional(11.0), col);
+                    }
+                }
+            }
+        }
+        // A SpotLight3D's cone: four edges and the rim at its range.
+        if let NodeKind::SpotLight { range, angle, .. } = kind {
+            let g = app.scene.global(n);
+            let col = if app.scene.is_selected(n) { theme::warning() } else { theme::warning().gamma_multiply(0.35) };
+            let a = angle.clamp(1.0, 89.0).to_radians();
+            let (r, d) = (range * a.sin(), range * a.cos());
+            let apex = g.transform_point(Vec3::ZERO);
+            let line = |p: Vec3, q: Vec3| {
+                if let Some((sa, sb)) = pr.segment(p, q) {
+                    painter.line_segment([to_pos(rect, sa), to_pos(rect, sb)], Stroke::new(1.0_f32, col));
+                }
+            };
+            let rim = |t: f32| g.transform_point(Vec3::new(t.cos() * r, t.sin() * r, -d));
+            for i in 0..4 {
+                line(apex, rim(i as f32 * std::f32::consts::FRAC_PI_2));
+            }
+            for i in 0..32 {
+                let t0 = i as f32 / 32.0 * std::f32::consts::TAU;
+                let t1 = (i + 1) as f32 / 32.0 * std::f32::consts::TAU;
+                line(rim(t0), rim(t1));
+            }
+        }
         // Direction a light shines / a camera looks.
         if matches!(kind, NodeKind::Camera { .. }) || matches!(kind, NodeKind::Light { range, .. } if range <= 0.0) {
             let g = app.scene.global(n);
@@ -357,7 +424,71 @@ pub fn view3d(app: &mut EditorApp, ui: &mut egui::Ui) {
     let local = |p: Pos2| (p.x - rect.min.x, p.y - rect.min.y);
     let snapping = app.snap != ui.input(|i| i.modifiers.command);
     let mut hover: Option<Handle> = None;
-    if let Some(sel) = selected {
+    // ---- Path3D points: drag one (Shift: up and down), Ctrl+click adds
+    //      one, Ctrl+Shift+click on one removes it.
+    let path_sel = selected.filter(|s| matches!(app.scene.kind_of(*s), Some(NodeKind::Path3D { .. })));
+    let mut path_busy = false;
+    if let Some(path) = path_sel {
+        let cmd = ui.input(|i| i.modifiers.command);
+        let point_hover = resp.hover_pos().and_then(|mp| app.scene.path_point_at(path, &pr, local(mp)));
+        if let Some(i) = point_hover {
+            path_busy = true;
+            if let Some(w) = app.scene.path_points_world(path).get(i) {
+                if let Some((sp, _)) = pr.segment(*w, *w) {
+                    painter.circle_stroke(to_pos(rect, sp), 7.0, Stroke::new(2.0_f32, theme::accent()));
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) && !alt && !cmd {
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+            if let Some(i) = app.scene.path_point_at(path, &pr, local(origin)) {
+                app.scene.label_next("Move Path Point");
+                app.view3d.path_drag = Some((path, i, app.scene.fresh_key()));
+            }
+        }
+        if let Some((p, i, key)) = app.view3d.path_drag {
+            path_busy = true;
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let (Some(mp), Some(from)) = (resp.interact_pointer_pos(), app.scene.path_points_world(p).get(i).copied()) {
+                    let (u, v) = local(mp);
+                    let (o, d) = app.view3d.cam.ray(u, v, rect.width(), rect.height());
+                    if let Some(to) = rail_editor_model::path_edit::drag_point(o, d, from, shift, snapping) {
+                        app.scene.move_path_point(p, i, to, key);
+                    }
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else {
+                app.view3d.path_drag = None;
+                app.scene.end_change();
+            }
+        }
+        if resp.clicked() && cmd && !alt {
+            if let Some(mp) = resp.interact_pointer_pos() {
+                path_busy = true;
+                let key = app.scene.fresh_key();
+                if let Some(i) = point_hover.filter(|_| shift) {
+                    app.scene.label_next("Remove Path Point");
+                    app.scene.remove_path_point(path, i, key);
+                } else {
+                    // On the ground at the height of the path's last point.
+                    let pts = app.scene.path_points_world(path);
+                    let y = pts.last().map_or(app.scene.global(path).transform_point(Vec3::ZERO).y, |p| p.y);
+                    let (u, v) = local(mp);
+                    let (o, d) = app.view3d.cam.ray(u, v, rect.width(), rect.height());
+                    if let Some(mut w) = rail_editor_model::path_edit::ray_plane(o, d, Vec3::new(0.0, y, 0.0), Vec3::Y) {
+                        if snapping {
+                            w = Vec3::new((w.x * 10.0).round() / 10.0, w.y, (w.z * 10.0).round() / 10.0);
+                        }
+                        app.scene.label_next("Add Path Point");
+                        app.scene.add_path_point(path, w, key);
+                    }
+                }
+                app.scene.end_change();
+            }
+        }
+    }
+    if let Some(sel) = selected.filter(|_| !path_busy) {
         if app.view3d.drag.is_none() {
             if let Some(mp) = resp.hover_pos() {
                 hover = hit_handle(&app.scene, sel, mode, &app.view3d.cam, &pr, local(mp));
@@ -373,7 +504,7 @@ pub fn view3d(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     }
     // ---- box selection: a left drag that did not grab the gizmo
-    if resp.drag_started_by(egui::PointerButton::Primary) && !alt && app.view3d.drag.is_none() {
+    if resp.drag_started_by(egui::PointerButton::Primary) && !alt && app.view3d.drag.is_none() && app.view3d.path_drag.is_none() && !path_busy {
         app.view3d.box_from = ui.input(|i| i.pointer.press_origin());
     }
     if let Some(from) = app.view3d.box_from {
@@ -431,7 +562,7 @@ pub fn view3d(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     // ---- selection by click
-    if resp.clicked() && hover.is_none() && !alt {
+    if resp.clicked() && hover.is_none() && !alt && !path_busy {
         if let Some(pos) = resp.interact_pointer_pos() {
             let marker = markers.iter().filter(|(_, p)| p.distance(pos) <= 14.0).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos))).map(|m| m.0);
             let hit = marker.or_else(|| {

@@ -39,6 +39,31 @@ impl EditScene {
         Ok(())
     }
 
+    /// Image file of a Sprite3D or Decal.
+    pub fn sprite3d_texture_path(&self, id: NodeId) -> Option<String> {
+        let (rail_scene::NodeKind::Sprite3D { texture, .. } | rail_scene::NodeKind::Decal { texture, .. }) = self.kind_of(id)? else { return None };
+        (texture != u32::MAX).then(|| self.lib.texture_path(rail_render::TextureHandle(texture)).map(str::to_string)).flatten()
+    }
+
+    /// Show an image file in a Sprite3D or Decal (None: nothing).
+    pub fn set_sprite3d_texture(&mut self, id: NodeId, path: Option<&str>, key: u64) -> Result<(), String> {
+        let kind = self.kind_of(id);
+        if !matches!(kind, Some(rail_scene::NodeKind::Sprite3D { .. } | rail_scene::NodeKind::Decal { .. })) {
+            return Err("not a Sprite3D or Decal".into());
+        }
+        let texture = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => self.lib.texture(p)?.0,
+            None => u32::MAX,
+        };
+        let kind = match kind {
+            Some(rail_scene::NodeKind::Sprite3D { pixel_size, color, billboard, sheet, .. }) => rail_scene::NodeKind::Sprite3D { texture, pixel_size, color, billboard, sheet },
+            Some(rail_scene::NodeKind::Decal { size, color, sheet, .. }) => rail_scene::NodeKind::Decal { texture, size, color, sheet },
+            _ => unreachable!(),
+        };
+        self.set_kind(id, kind, key);
+        Ok(())
+    }
+
     /// The size (pixels, before the node's scale) a Sprite2D is drawn at:
     /// its frame of the image, or its Size without one.
     pub fn sprite_extent(&self, id: NodeId) -> Option<rail_math::Vec2> {

@@ -33,6 +33,10 @@ pub struct AppConfig {
     pub title: String,
     /// Window icon: RGBA bytes, width, height.
     pub icon: Option<(Vec<u8>, u32, u32)>,
+    /// Esc (Action::PAUSE) ends the program. On for the engine's own
+    /// samples; games (rail-run) leave Esc to the game unless the project
+    /// says `esc_quits: true`. Closing the window always ends it.
+    pub esc_quits: bool,
 }
 
 impl Default for AppConfig {
@@ -50,6 +54,7 @@ impl Default for AppConfig {
             rest: Vec::new(),
             title: "Rail".into(),
             icon: None,
+            esc_quits: true,
         }
     }
 }
@@ -235,6 +240,7 @@ pub fn run<P: Platform>(p: &mut P, eng: &mut Engine, scene: &mut dyn Scene, opts
     let mut show_stats = 1u8;
     let mut text = TextBuf::<96>::new();
     let mut shot_n = 0u32;
+    let mut requests = Vec::new();
 
     loop {
         let t0 = Instant::now();
@@ -242,7 +248,7 @@ pub fn run<P: Platform>(p: &mut P, eng: &mut Engine, scene: &mut dyn Scene, opts
             break;
         }
         actions.update(&map, &raw);
-        if actions.pressed(Action::PAUSE) {
+        if opts.esc_quits && actions.pressed(Action::PAUSE) {
             break;
         }
         if actions.pressed(Action::TOGGLE_STATS) {
@@ -265,6 +271,18 @@ pub fn run<P: Platform>(p: &mut P, eng: &mut Engine, scene: &mut dyn Scene, opts
         scene.raw_input(&raw);
         scene.update(dt, &mut actions);
         p.set_cursor_grab(scene.wants_cursor_grab());
+        scene.app_requests(&mut requests);
+        let mut quit = false;
+        for r in requests.drain(..) {
+            match r {
+                crate::AppRequest::Quit => quit = true,
+                crate::AppRequest::Window(w) => p.apply_window(w),
+                crate::AppRequest::VSync(on) => eng.set_vsync(on),
+            }
+        }
+        if quit {
+            break;
+        }
         let t1 = Instant::now();
         scene.render(eng);
         let t2 = Instant::now();

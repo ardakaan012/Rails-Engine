@@ -12,8 +12,8 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Bloom images: half size, quarter size, ... (at most this many).
 const BLOOM_LEVELS: usize = 6;
-/// `Post` in the shader: 2 matrices + 3 vec4.
-const POST_FLOATS: usize = 2 * 16 + 3 * 4;
+/// `Post` in the shader: 2 matrices + 7 vec4.
+const POST_FLOATS: usize = 2 * 16 + 7 * 4;
 /// `Pass` in the shader: 3 vec4.
 const PASS_FLOATS: usize = 3 * 4;
 
@@ -92,6 +92,11 @@ pub struct Post {
     ssao_g1: wgpu::BindGroup,
     blur_g1: wgpu::BindGroup,
     comp_g1: wgpu::BindGroup,
+    /// The composite's bind group with a color table (grading), made when
+    /// the table changes: (its key, the group).
+    comp_lut: Option<(u64, wgpu::BindGroup)>,
+    comp_layout: wgpu::BindGroupLayout,
+    _no_lut: (wgpu::Texture, wgpu::TextureView),
     fxaa_g1: wgpu::BindGroup,
     /// Down pass i reads (hdr or level i-1), up pass i reads level i.
     down_g1: Vec<wgpu::BindGroup>,
@@ -145,7 +150,9 @@ impl Post {
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rail-post-depth"), entries: &[tex_entry(0, true)] });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rail-post-tex"), entries: &[tex_entry(0, false)] });
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rail-post-bloom"), entries: &[tex_entry(0, false), uniform_entry(1, PASS_FLOATS)] });
-        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rail-post-comp"), entries: &[tex_entry(0, false), tex_entry(1, false), tex_entry(2, false)] });
+        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rail-post-comp"), entries: &[tex_entry(0, false), tex_entry(1, false), tex_entry(2, false), tex_entry(3, false)] });
+        // Stands in for the color table when there is none (never read).
+        let no_lut = texture(device, 1, 1, LDR_FORMAT, "rail-no-lut");
         let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rail-post-g0"),
             layout: &g0_layout,
@@ -164,6 +171,7 @@ impl Post {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ao2.1) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&levels[0].view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&no_lut.1) },
             ],
         });
         let bloom_g1 = |v: &wgpu::TextureView, buf: &wgpu::Buffer| {
@@ -214,6 +222,9 @@ impl Post {
             ssao_g1,
             blur_g1,
             comp_g1,
+            comp_lut: None,
+            comp_layout,
+            _no_lut: no_lut,
             fxaa_g1,
             down_g1,
             up_g1,
@@ -231,7 +242,10 @@ impl Post {
 
     /// Record the passes: from the HDR image (and the depth buffer) to
     /// `out` (the frame's 8-bit image), for a `w × h` frame.
-    pub fn run(&mut self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, out: &wgpu::TextureView, look: &Look, proj: &Mat4, w: u32, h: u32) {
+    /// `lut`: the color grading's table (its view and a key that changes
+    /// when it does); `frame`: a frame counter (film grain).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, out: &wgpu::TextureView, look: &Look, proj: &Mat4, w: u32, h: u32, lut: Option<(&wgpu::TextureView, u64)>, frame: u32) {
         let (w, h) = (w.clamp(1, self.max.0), h.clamp(1, self.max.1));
         let ssao_on = look.ssao > 0.0;
         let bloom_on = look.bloom > 0.0;
@@ -246,6 +260,36 @@ impl Post {
         let gain = rail_raster::FILMIC_GAIN * look.exposure;
         self.data.extend_from_slice(&[if look.filmic { 1.0 } else { 0.0 }, gain, if ssao_on { look.ssao } else { 0.0 }, look.ssao_radius]);
         self.data.extend_from_slice(&[if bloom_on { look.bloom } else { 0.0 }, look.bloom_threshold, if look.fxaa { 1.0 } else { 0.0 }, 0.0]);
+        // Color grading: saturation, contrast, vignette, grain; the tints
+        // as multipliers (+ table strength, frame, on).
+        let g = &look.grade;
+        let graded = !g.is_neutral();
+        let lut_on = graded && lut.is_some() && g.lut.is_some();
+        let (ts, tm, th) = (g.tint_factor(g.shadows), g.tint_factor(g.midtones), g.tint_factor(g.highlights));
+        self.data.extend_from_slice(&[g.saturation, g.contrast, g.vignette, g.grain]);
+        self.data.extend_from_slice(&[ts.x, ts.y, ts.z, if lut_on { g.lut_strength } else { 0.0 }]);
+        self.data.extend_from_slice(&[tm.x, tm.y, tm.z, (frame % 4096) as f32]);
+        self.data.extend_from_slice(&[th.x, th.y, th.z, if graded { 1.0 } else { 0.0 }]);
+        // The composite reads the table through its own bind group.
+        if let Some((view, key)) = lut.filter(|_| lut_on) {
+            if self.comp_lut.as_ref().is_none_or(|c| c.0 != key) {
+                let g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rail-post-comp-lut"),
+                    layout: &self.comp_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.hdr_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self._ao2.1) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.levels[0].view) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view) },
+                    ],
+                });
+                self.comp_lut = Some((key, g1));
+            }
+        }
+        let comp_g1 = match (&self.comp_lut, lut_on) {
+            (Some((_, g1)), true) => g1,
+            _ => &self.comp_g1,
+        };
         bytes_of(&self.data, &mut self.bytes);
         queue.write_buffer(&self.uniforms, 0, &self.bytes);
         let full = |enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, pipe: &wgpu::RenderPipeline, g0: &wgpu::BindGroup, g1: &wgpu::BindGroup, vw: u32, vh: u32| {
@@ -304,10 +348,10 @@ impl Post {
             }
         }
         if look.fxaa {
-            full(enc, &self.ldr.1, clear, &self.composite, &self.g0, &self.comp_g1, w, h);
+            full(enc, &self.ldr.1, clear, &self.composite, &self.g0, comp_g1, w, h);
             full(enc, out, clear, &self.fxaa, &self.g0, &self.fxaa_g1, w, h);
         } else {
-            full(enc, out, clear, &self.composite, &self.g0, &self.comp_g1, w, h);
+            full(enc, out, clear, &self.composite, &self.g0, comp_g1, w, h);
         }
     }
 }

@@ -4,6 +4,16 @@ use rail_input::{ActionState, InputMap, RawInput};
 use rail_ui::Canvas;
 
 /// A demo scene. All methods run every frame and must not allocate.
+/// What a scene can ask of the frame loop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppRequest {
+    /// Close the program.
+    Quit,
+    Window(rail_platform::WindowRequest),
+    /// VSync for a GPU that draws straight to the window.
+    VSync(bool),
+}
+
 pub trait Scene {
     fn name(&self) -> &'static str;
     /// Register game-specific actions and bindings (called once before the loop).
@@ -22,6 +32,9 @@ pub trait Scene {
     fn wants_cursor_grab(&self) -> bool {
         false
     }
+    /// Window changes, VSync and quitting the scene asked for this frame
+    /// (drained by the frame loop).
+    fn app_requests(&mut self, _out: &mut Vec<AppRequest>) {}
     /// Advance simulation by a variable frame `dt` (scenes run their own fixed step).
     fn update(&mut self, dt: f32, input: &mut ActionState);
     /// Geometry stage: `begin_frame` + draw submissions.

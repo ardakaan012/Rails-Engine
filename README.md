@@ -53,18 +53,20 @@ The editor (`rail-editor`) is a desktop program built with egui. If you have use
 
 | Area | What Rail has |
 |---|---|
-| **Scenes** | A tree of nodes with transforms, visibility, signals and groups. Scenes are stored as readable text (`.rscn`). Any scene can be instanced inside another one, and instances can override properties of their children. |
-| **Rendering** | Two renderers draw from the same frame description. The **software renderer** is multithreaded and runs on any CPU. The **GPU renderer** (wgpu: Vulkan, DirectX 12, Metal or OpenGL) does per-pixel lighting, shadows from the sun and from omni and spot lights, a sky, normal maps, projected decals, GGX metals, SSAO, bloom, ACES tone mapping and FXAA. By default the engine picks the GPU when one is available and falls back to software otherwise. |
-| **Lights** | `DirectionalLight3D`, `OmniLight3D` and `SpotLight3D`. On the GPU up to 16 shadow maps are shared between lights (a spot light uses 1, an omni light uses 6). For static scenery you can bake lightmaps (`LightmapGI`) on the CPU. Moving objects then pick up the baked ambient light from light probes. |
-| **3D models** | glTF 2.0 (`.glb` / `.gltf`) and OBJ. glTF brings in materials, textures, skeletons and animations. Drag a model into the viewport and it becomes a `MeshInstance3D`. |
+| **Scenes** | A tree of nodes with transforms, visibility, signals and groups. Scenes are stored as readable text (`.rscn`). Any scene can be instanced inside another one, and instances can override properties of their children. A branch of the tree can be saved as its own scene. `Path3D` and `PathFollow3D` move things along smooth curves you edit in the viewport, and `MultiMeshInstance3D` scatters many copies of a mesh (grass, rocks) and thins them out with distance. |
+| **Rendering** | Two renderers draw from the same frame description. The **software renderer** is multithreaded and runs on any CPU. The **GPU renderer** (wgpu: Vulkan, DirectX 12, Metal or OpenGL) does per-pixel lighting, shadows from the sun and from omni and spot lights, a sky, normal maps, projected decals, GGX metals, SSAO, bloom, ACES tone mapping and FXAA. By default the engine picks the GPU when one is available and falls back to software otherwise. Meshes that repeat are drawn with GPU instancing automatically. |
+| **Atmosphere and look** | Height fog with volumetric light shafts on the GPU, color grading (LUT tables, saturation, contrast, shadow/midtone/highlight tints, vignette, film grain), sky reflections on metals, and foliage materials that are double-sided, cast cut-out leaf shadows and sway in the wind. |
+| **Lights** | `DirectionalLight3D`, `OmniLight3D` and `SpotLight3D`. Up to 16 omni and spot lights can light a frame. Their shadows are drawn on the GPU, and also by the software renderer when **Project Settings → Light shadows** is on. For static scenery you can bake lightmaps (`LightmapGI`) on the CPU, with shadows from every light and bounced light. Moving objects then pick up the baked ambient light from light probes. |
+| **3D models** | glTF 2.0 (`.glb` / `.gltf`) and OBJ. glTF brings in materials, textures, skeletons and animations. Drag a model into the viewport and it becomes a `MeshInstance3D`. Import settings fix a model's size and up axis. |
 | **Animation** | An `Animator` node (like Godot's AnimationPlayer) that can animate any property of any node, plus skeletal animation from glTF. You also get an AnimationTree-style blend graph with a state machine, root motion, `BoneAttachment3D`, two-bone IK (`SkeletonIK3D`) and retargeting of animations between skeletons. |
-| **Physics** | 3D and 2D bodies as in Godot: Static, Rigid, Kinematic and Area bodies, with box, sphere, capsule and triangle-mesh shapes. There are layers and masks, friction and bounce, `move_and_slide` with slope and step handling, raycasts, sleeping bodies and a fixed 60 Hz step. The 3D solver is contact-based, with real rotating shapes, and has pin, distance, hinge and slider joints. |
+| **Physics** | 3D and 2D bodies as in Godot: Static, Rigid, Kinematic and Area bodies, with box, sphere, capsule and triangle-mesh shapes. There are layers and masks, friction and bounce, `move_and_slide` with slope and step handling, raycasts, sleeping bodies and a fixed 60 Hz step. The 3D solver is contact-based, with real rotating shapes, and has pin, distance, hinge and slider joints. `Ragdoll3D` turns an animated character into a ragdoll with one call and back again. |
 | **2D** | `Sprite2D` (with sprite sheets), `AnimatedSprite2D`, `Camera2D` (zoom, smoothing, limits), a `TileMap2D` you paint in the editor whose solid cells become collision, and `CPUParticles2D`. |
 | **Particles** | `CPUParticles3D` and `CPUParticles2D`: emission shapes, spread, gravity, damping, size and color curves over a particle's life, one-shot bursts, and control from scripts. |
 | **Navigation** | `NavigationRegion3D` bakes the walkable floor from the level's static geometry. `NavigationAgent3D` follows A* paths, and scripts can ask for a path directly. |
 | **Audio** | WAV and Ogg Vorbis, both decoded by Rail itself with no external decoder libraries. `AudioSource`, `AudioSource2D` and `AudioSource3D` nodes, a bus mixer with low-pass, high-pass and reverb effects, and output through cpal. |
 | **In-game UI** | Control nodes: Panel, Label, Button, ProgressBar, TextureRect, text fields, sliders, check boxes and item lists, plus Box, Grid, Margin, Center and Scroll containers. Layout uses anchors and offsets on a 1280×720 design screen that scales to any window. Fonts can be imported from TTF or OTF. |
 | **Scripting** | **Rail Script**, a small indentation-based language similar to GDScript, plus Rust plugins for code that needs to be fast. |
+| **Translation** | Put CSV files (`key,en,tr,...`) in a `translations` folder and the game can switch languages at runtime. |
 | **Saving** | `Save.write("user://save.ron", data)` and `Save.read(...)`. Saves go to the normal per-user data folder on each operating system. |
 | **Input** | An input map of named actions bound to keys, mouse buttons and gamepads, edited in Project Settings. Mouse capture and raw mouse motion are available for first-person cameras. |
 | **Export** | Builds a Windows or Linux game, either as a single self-contained executable or as a folder plus a .zip, with the game's name and icon. |
@@ -288,7 +290,12 @@ crates/                 the engine (it must not know about any particular game)
 games/extraction        sample game #1
 samples/                small sample scenes
 docs/                   one guide per feature
-tools/                  helper scripts (quality gate, font baking)
+tools/                  helper tools:
+  gltool                small edits to .glb models (finger poses, weapon sights, clips)
+  sfxgen                generates placeholder sound effects as WAV files
+  texgen                generates tileable PBR texture sets and color-grading LUTs
+  check.sh              the quality gate (Linux)
+  make_ui_font.py       bakes the in-game UI font
 ```
 
 More detail about how the crates depend on each other is in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -356,9 +363,9 @@ The tests cover the importers, scene save and load round trips, hot reload, both
 
 - **Not everything has been tried by hand.** The newest features are covered by automated tests, but not all of them have been tested by hand on real hardware yet.
 - **Windows and Linux only for now.** There is no web, Android or iOS export and no networking yet, and macOS is untested. The platform layer is a trait, so adding a new platform does not require touching the rest of the engine.
-- **The CPU and GPU renderers do not look exactly the same.** The software renderer lights per vertex or per face, while the GPU lights per pixel, so smooth surfaces look a little different. On the CPU, roughness and metallic are approximated, see-through surfaces are dithered, and normal maps only work on the GPU. Omni and spot lights cast moving shadows only on the GPU (on the CPU their shadows come from baked lightmaps), and decals are drawn as flat cards on the CPU.
+- **The CPU and GPU renderers do not look exactly the same.** The software renderer lights per vertex or per face, while the GPU lights per pixel, so smooth surfaces look a little different. On the CPU, roughness and metallic are approximated, see-through surfaces are dithered, and normal maps only work on the GPU. Decals are drawn as flat cards on the CPU, the CPU does not cut foliage shadows, and volumetric fog and LUT color grading are GPU-only.
 - **The editor viewport does not run IK.** `SkeletonIK3D` only takes effect when the game is playing.
-- **Exported `.exe` files show the default icon in Explorer.** The game's icon is used for its window and taskbar button only.
+- **Window settings from scripts need a real window.** `Display.*` calls (fullscreen, window size) do nothing in the editor's Game tab.
 - **Lightmaps are for static scenery.** Baking runs on the CPU and only covers meshes that do not move.
 - **Some editor features are missing.** There are no floating or dockable panels and no four-view layout yet.
 
@@ -373,18 +380,19 @@ Each feature has its own guide in [`docs/`](docs):
 | [EDITOR.md](docs/EDITOR.md) | The editor: first projects, the Inspector, materials, textures, export, shortcuts |
 | [RAIL_SCRIPT_V2.md](docs/RAIL_SCRIPT_V2.md) | The Rail Script language and engine API |
 | [RUST.md](docs/RUST.md) | Rust plugins and the script ↔ Rust bridge |
-| [SCENES.md](docs/SCENES.md) | Scene instancing and overrides |
+| [SCENES.md](docs/SCENES.md) | Scene instancing and overrides, paths, MultiMesh |
 | [MODELS.md](docs/MODELS.md) | Importing 3D models, bones, IK |
 | [ANIMATION.md](docs/ANIMATION.md) | Animator, timeline, blend trees, root motion, retargeting |
-| [PHYSICS.md](docs/PHYSICS.md) | Bodies, shapes, layers, characters, joints |
+| [PHYSICS.md](docs/PHYSICS.md) | Bodies, shapes, layers, characters, joints, ragdolls |
 | [2D.md](docs/2D.md) | Sprites, animated sprites, Camera2D, tile maps, 2D particles |
 | [PARTICLES.md](docs/PARTICLES.md) | 3D particles |
 | [NAVIGATION.md](docs/NAVIGATION.md) | Navigation meshes and agents |
-| [LIGHTING.md](docs/LIGHTING.md) | Sun, sky, and the modern look (tone mapping, SSAO, bloom) |
+| [LIGHTING.md](docs/LIGHTING.md) | Sun, omni and spot lights, sky, the modern look, fog, color grading, lightmaps, foliage |
 | [GPU.md](docs/GPU.md) | The GPU renderer and how the renderer is chosen |
 | [AUDIO.md](docs/AUDIO.md) | Sound nodes, buses, effects |
 | [UI.md](docs/UI.md) | In-game UI controls and layout |
 | [SAVING.md](docs/SAVING.md) | Save files and `user://` |
+| [TRANSLATION.md](docs/TRANSLATION.md) | Translating a game into several languages |
 | [DEBUGGER.md](docs/DEBUGGER.md) | The script debugger |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the engine is put together |
 

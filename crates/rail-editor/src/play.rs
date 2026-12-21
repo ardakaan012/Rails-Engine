@@ -1,6 +1,7 @@
 //! Running the game from the editor: Play starts `rail-run` (built next to
 //! the editor) in its own window; Pause and Stop talk to it through its
-//! standard input, and everything it prints shows up in Output.
+//! standard input, and everything it prints shows up in Output. The script
+//! debugger reaches it over a local connection (`--debug`).
 //!
 //! A project with Rust code (`native/`) is built first (`cargo build`, its
 //! output in Output) and its own program runs instead of `rail-run`.
@@ -26,6 +27,7 @@ struct Pending {
     base: PathBuf,
     stats: bool,
     collisions: bool,
+    debug: Option<String>,
 }
 
 /// Lines a child prints (standard output and error) into `tx`, each
@@ -56,7 +58,7 @@ fn no_console(cmd: &mut Command) {
 }
 
 /// Start the game program `exe` on `scene`.
-fn spawn_game(exe: &Path, scene: &Path, base: &Path, stats: bool, collisions: bool, tx: &Sender<String>) -> Result<(Child, Option<ChildStdin>), String> {
+fn spawn_game(exe: &Path, scene: &Path, base: &Path, stats: bool, collisions: bool, debug: Option<&str>, tx: &Sender<String>) -> Result<(Child, Option<ChildStdin>), String> {
     let mut cmd = Command::new(exe);
     // The project's window size (Project Settings), else 1280×720.
     let (w, h) = rail_runtime::Project::load(&base.join("project.rail").to_string_lossy()).ok().and_then(|p| p.window).unwrap_or((1280, 720));
@@ -66,6 +68,10 @@ fn spawn_game(exe: &Path, scene: &Path, base: &Path, stats: bool, collisions: bo
     }
     if collisions {
         cmd.arg("--collisions");
+    }
+    if let Some(addr) = debug {
+        // The script debugger: breakpoints and stepping from the editor.
+        cmd.arg("--debug").arg(addr);
     }
     cmd.current_dir(base).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     no_console(&mut cmd);
@@ -99,18 +105,19 @@ pub fn runner_path() -> Option<PathBuf> {
 }
 
 impl GameProcess {
-    /// `stats`: the stats line; `collisions`: collision shape wireframes.
-    pub fn start(scene: &Path, base: &Path, stats: bool, collisions: bool) -> Result<GameProcess, String> {
+    /// `stats`: the stats line; `collisions`: collision shape wireframes;
+    /// `debug`: the editor's script debugger address.
+    pub fn start(scene: &Path, base: &Path, stats: bool, collisions: bool, debug: Option<String>) -> Result<GameProcess, String> {
         let (tx, rx) = channel();
         if rail_editor_model::native::has_native(base) {
             let exe = rail_editor_model::native::native_exe(base, false, std::env::consts::EXE_SUFFIX).ok_or("native/Cargo.toml has no [package] name")?;
             let _ = tx.send("Building the project's Rust code (native/) with cargo…".to_string());
             let child = spawn_cargo(base, false, &tx)?;
-            let pending = Pending { exe, scene: scene.to_path_buf(), base: base.to_path_buf(), stats, collisions };
+            let pending = Pending { exe, scene: scene.to_path_buf(), base: base.to_path_buf(), stats, collisions, debug };
             return Ok(GameProcess { child, stdin: None, rx, tx, pending: Some(pending) });
         }
         let exe = runner_path().ok_or("the game runner (rail-run) was not found next to the editor. Build it with: cargo build -p rail-run")?;
-        let (child, stdin) = spawn_game(&exe, scene, base, stats, collisions, &tx)?;
+        let (child, stdin) = spawn_game(&exe, scene, base, stats, collisions, debug.as_deref(), &tx)?;
         Ok(GameProcess { child, stdin, rx, tx, pending: None })
     }
 
@@ -130,7 +137,7 @@ impl GameProcess {
                     let _ = self.tx.send("ERROR: the project's Rust code (native/) did not build; see the lines above.".to_string());
                     return false;
                 }
-                match spawn_game(&p.exe, &p.scene, &p.base, p.stats, p.collisions, &self.tx) {
+                match spawn_game(&p.exe, &p.scene, &p.base, p.stats, p.collisions, p.debug.as_deref(), &self.tx) {
                     Ok((child, stdin)) => {
                         self.child = child;
                         self.stdin = stdin;

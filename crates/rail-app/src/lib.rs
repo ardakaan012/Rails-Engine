@@ -15,4 +15,5 @@ pub use app::{draw_frame, launch, AppConfig};
 #[cfg(feature = "window")]
 pub use rail_platform::DesktopWindow;
 pub use engine::{Engine, Timings, OUT_H, OUT_W};
-pub use scene::Scene;
+pub use scene::{AppRequest, Scene};
+pub use rail_platform::WindowRequest;

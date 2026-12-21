@@ -120,7 +120,9 @@ impl Fiber {
         self.stack.push(v);
     }
 
-    pub fn run(&mut self, prog: &Program, vars: &mut [Val], me: NodeId, api: &mut dyn Api) -> Result<Outcome, ScriptError> {
+    /// `vars` is borrowed only for a moment at a time (never while the
+    /// engine is called), so a call back into this script can use them too.
+    pub fn run(&mut self, prog: &Program, vars: &std::cell::RefCell<Vec<Val>>, me: NodeId, api: &mut dyn Api) -> Result<Outcome, ScriptError> {
         let mut budget = BUDGET;
         let debugging = super::debug::active();
         loop {
@@ -135,7 +137,7 @@ impl Fiber {
                 self.last_depth = depth;
                 if let Some(at_breakpoint) = super::debug::should_break(&prog.file, pos.line, depth, None) {
                     let (stack, locals) = self.debug_view(prog);
-                    super::debug::record(prog, me, pos.line, at_breakpoint, stack, locals, vars);
+                    super::debug::record(prog, me, pos.line, at_breakpoint, stack, locals, &vars.borrow());
                     return Ok(Outcome::Suspended(Wait::Debug));
                 }
             }
@@ -166,8 +168,11 @@ impl Fiber {
                     let v = st.pop().unwrap_or_default();
                     st[base + s as usize] = v;
                 }
-                Op::LoadVar(i) => st.push(vars[i as usize].clone()),
-                Op::StoreVar(i) => vars[i as usize] = st.pop().unwrap_or_default(),
+                Op::LoadVar(i) => st.push(vars.borrow()[i as usize].clone()),
+                Op::StoreVar(i) => {
+                    let v = st.pop().unwrap_or_default();
+                    vars.borrow_mut()[i as usize] = v;
+                }
                 Op::SelfNode => st.push(Val::Node(me)),
                 Op::GetSelfProp(k) => {
                     let v = api.get_prop(me, &prog.names[k as usize]).map_err(fail)?;
@@ -721,6 +726,44 @@ fn builtin(id: usize, a: &[Val], me: NodeId, api: &mut dyn Api) -> Result<Val, S
             }
             _ => Val::Float(n(0)? + (n(1)? - n(0)?) * n(2)?),
         },
+        // Step from a toward b by at most delta (numbers and vectors).
+        "move_toward" => {
+            let d = n(2)?.max(0.0);
+            match (&a[0], &a[1]) {
+                (Val::Vec3(x), Val::Vec3(y)) => {
+                    let to = *y - *x;
+                    let len = to.length() as f64;
+                    Val::Vec3(if len <= d || len < 1e-9 { *y } else { *x + to * (d / len) as f32 })
+                }
+                (Val::Vec2(x), Val::Vec2(y)) => {
+                    let to = *y - *x;
+                    let len = to.length() as f64;
+                    Val::Vec2(if len <= d || len < 1e-9 { *y } else { *x + to * (d / len) as f32 })
+                }
+                _ => {
+                    let (x, y) = (n(0)?, n(1)?);
+                    Val::Float(if (y - x).abs() <= d { y } else { x + d * (y - x).signum() })
+                }
+            }
+        }
+        // Turn from angle a toward b (radians) the short way round.
+        "lerp_angle" => {
+            let (x, y, t) = (n(0)?, n(1)?, n(2)?);
+            let tau = std::f64::consts::TAU;
+            let d = ((y - x) % tau + tau * 1.5) % tau - tau * 0.5;
+            Val::Float(x + d * t)
+        }
+        "smoothstep" => {
+            let (e0, e1, x) = (n(0)?, n(1)?, n(2)?);
+            let t = if e1 != e0 { ((x - e0) / (e1 - e0)).clamp(0.0, 1.0) } else { 0.0 };
+            Val::Float(t * t * (3.0 - 2.0 * t))
+        }
+        "wrapf" => {
+            let (v, lo, hi) = (n(0)?, n(1)?, n(2)?);
+            let r = hi - lo;
+            Val::Float(if r.abs() < 1e-12 { lo } else { lo + (v - lo).rem_euclid(r) })
+        }
+        "tween_property" | "tr" => api.node_call(me, name, a)?,
         "linear_to_db" => {
             let v = n(0)?;
             Val::Float(if v <= 1e-4 { -80.0 } else { 20.0 * v.log10() })
@@ -776,11 +819,12 @@ fn builtin(id: usize, a: &[Val], me: NodeId, api: &mut dyn Api) -> Result<Val, S
             let v = rail_math::Vec2::new(on(api, &r) - on(api, &l), on(api, &d) - on(api, &u));
             Val::Vec2(if v.length() > 1.0 { v.normalize_or_zero() } else { v })
         }
-        "Input.get_mouse_position" | "Input.get_mouse_motion" | "Input.get_mouse_wheel" | "Input.set_mouse_mode" | "Input.is_mouse_captured" => api.node_call(me, name, a)?,
+        "Input.get_mouse_position" | "Input.get_mouse_motion" | "Input.get_mouse_wheel" | "Input.set_mouse_mode" | "Input.is_mouse_captured" | "Input.get_joy_axis" | "Input.get_joy_vector" | "Input.is_joy_connected" => api.node_call(me, name, a)?,
         "Time.now" => Val::Float(api.time()),
         "Audio.set_bus_volume_db" | "Audio.get_bus_volume_db" | "Audio.set_bus_mute" | "Audio.is_bus_mute" => api.node_call(me, name, a)?,
         "Save.write" | "Save.read" | "Save.exists" | "Save.remove" | "Save.list" => api.node_call(me, name, a)?,
         "Navigation.get_path" | "Navigation.get_closest_point" => api.node_call(me, name, a)?,
+        n if n.starts_with("Game.") || n.starts_with("Display.") => api.node_call(me, name, a)?,
         other => return Err(format!("{other}() is not available here")),
     })
 }
@@ -814,6 +858,13 @@ fn method(recv: &Val, m: &str, a: &[Val], api: &mut dyn Api) -> Result<Val, Stri
                 Val::Vec3(*v + (w - *v) * n(1)? as f32)
             }
             "abs" => Val::Vec3(Vec3::new(v.x.abs(), v.y.abs(), v.z.abs())),
+            // Turned around `axis` by `angle` radians.
+            "rotated" => {
+                let axis = a.first().and_then(|x| x.as_vec3()).ok_or("rotated(axis: Vec3, angle) needs an axis")?;
+                Val::Vec3(rail_math::Quat::from_axis_angle(axis.normalize_or_zero(), n(1)? as f32).rotate(*v))
+            }
+            "length_squared" => Val::Float(v.length_sq() as f64),
+            "direction_to" => Val::Vec3((a.first().and_then(|x| x.as_vec3()).ok_or("direction_to() needs a Vec3")? - *v).normalize_or_zero()),
             _ => return Err(format!("Vec3 has no function '{m}'")),
         },
         Val::Vec2(v) => {
@@ -834,6 +885,18 @@ fn method(recv: &Val, m: &str, a: &[Val], api: &mut dyn Api) -> Result<Val, Stri
                     Val::Vec2(*v + (w - *v) * n(1)? as f32)
                 }
                 "abs" => Val::Vec2(Vec2::new(v.x.abs(), v.y.abs())),
+                // Turned by `angle` radians.
+                "rotated" => {
+                    let (s, c) = (n(0)? as f32).sin_cos();
+                    Val::Vec2(Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c))
+                }
+                "angle" => Val::Float((v.y as f64).atan2(v.x as f64)),
+                "length_squared" => Val::Float((v.x * v.x + v.y * v.y) as f64),
+                "direction_to" => {
+                    let d = other()? - *v;
+                    let l = d.length();
+                    Val::Vec2(if l > 0.0 { d * (1.0 / l) } else { d })
+                }
                 _ => return Err(format!("Vec2 has no function '{m}'")),
             }
         }

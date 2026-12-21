@@ -184,6 +184,7 @@ pub fn default_kind(kind: &NodeKind) -> NodeKind {
         },
         NodeKind::Camera { .. } => initial_kind(NewNode::Camera3D),
         NodeKind::Light { range, .. } => initial_kind(if range > 0.0 { NewNode::OmniLight3D } else { NewNode::DirectionalLight3D }),
+        NodeKind::SpotLight { .. } => initial_kind(NewNode::SpotLight3D),
         NodeKind::Area { .. } => initial_kind(NewNode::Area3D),
         NodeKind::Area2D { .. } => initial_kind(NewNode::Area2D),
         // A joint keeps its type and its other body; limits go back to "as they start".

@@ -155,7 +155,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     ui.end_row();
                     ui.label("Albedo Texture").on_hover_text("A PNG image painted on the surface. Drop one from the FileSystem.");
-                    texture_slot(ui, "albedo_tex", &mut d.albedo_texture, &pngs);
+                    texture_slot(ui, "albedo_tex", &mut d.textures.albedo, &pngs);
                     ui.end_row();
                     ui.label("UV Scale").on_hover_text("How many times the texture repeats across the surface (needs Repeat in the image's import settings).");
                     ui.horizontal(|ui| {
@@ -176,14 +176,35 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.label("Opacity").on_hover_text("1 = solid. Lower values let things behind show through (drawn as a fine dot pattern).");
                     slider(ui, &mut d.values.opacity, "How solid the surface is.");
                     ui.end_row();
-                    ui.label("Roughness").on_hover_text("1 = matte. Lower values add a shiny highlight from the sun.");
+                    ui.label("Roughness").on_hover_text("1 = matte. Lower values add a shiny highlight and sharper reflections of the sky.");
                     slider(ui, &mut d.values.roughness, "1 = matte, 0 = very shiny.");
                     ui.end_row();
                     ui.label("Metallic").on_hover_text("1 = metal: the highlight takes the albedo color and the base gets darker.");
                     slider(ui, &mut d.values.metallic, "0 = plastic/wood, 1 = metal.");
                     ui.end_row();
-                    ui.label("Normal Map").on_hover_text("Stored for the GPU renderer (step 8); the software renderer does not use it yet.");
-                    texture_slot(ui, "normal_tex", &mut d.normal_texture, &pngs);
+                    ui.label("Normal Map").on_hover_text("Bumps painted in a texture (tangent space, green up as glTF). The GPU uses it fully; the software renderer as a simple per-pixel brightness.");
+                    texture_slot(ui, "normal_tex", &mut d.textures.normal, &pngs);
+                    ui.end_row();
+                    ui.label("Normal Strength").on_hover_text("How much the normal map bends the light (1 = as painted, 0 = flat).");
+                    ui.add(egui::Slider::new(&mut d.values.normal_scale, 0.0..=4.0));
+                    ui.end_row();
+                    ui.label("Metal / Rough Map").on_hover_text("glTF's metallic-roughness texture: green × Roughness, blue × Metallic (GPU).");
+                    texture_slot(ui, "metal_rough_tex", &mut d.textures.metal_rough, &pngs);
+                    ui.end_row();
+                    ui.label("Occlusion Map").on_hover_text("Ambient occlusion (red): creases get less ambient light and fewer reflections (GPU).");
+                    texture_slot(ui, "occlusion_tex", &mut d.textures.occlusion, &pngs);
+                    ui.end_row();
+                    ui.label("Occlusion Strength").on_hover_text("0 = ignore the occlusion map, 1 = use it fully.");
+                    slider(ui, &mut d.values.occlusion_strength, "How much of the occlusion map is used.");
+                    ui.end_row();
+                    ui.label("Emission Map").on_hover_text("Glow painted in a texture, × Emission (GPU). With black Emission the texture glows at its own color.");
+                    texture_slot(ui, "emission_tex", &mut d.textures.emission, &pngs);
+                    ui.end_row();
+                    ui.label("Double Sided").on_hover_text("Both sides are drawn (leaves, grass, fences). With a color texture its see-through pixels also leave holes in the shadows (GPU), and some sun shines through.");
+                    ui.checkbox(&mut d.values.double_sided, "");
+                    ui.end_row();
+                    ui.label("Wind").on_hover_text("How much it sways in the WorldEnvironment's wind, growing with height above the mesh's origin: 0 still, grass about 0.3, bushes 0.15, trees 0.03.");
+                    ui.add(egui::Slider::new(&mut d.values.wind, 0.0..=1.0));
                     ui.end_row();
                 });
                 if let Some(e) = &ed.error {

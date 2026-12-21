@@ -10,6 +10,16 @@ pub enum Shading {
     Vertex,
     /// Vertex colors as-is.
     Unlit,
+    /// Light baked into a lightmap (LightmapGI): the surface's texture is
+    /// the lit color (rgb = color / 2, in the look's color space: sRGB in
+    /// the filmic look), and its alpha is 0.5 + 0.5 × the share of that
+    /// light that is not the sun's, so the sun shadows of moving things
+    /// still darken it. Not saved in scenes (made when lightmaps load).
+    Baked,
+    /// A Decal's card (made by `collect_cards`): the GPU projects its
+    /// texture onto the surfaces in the box around the card (as deep as the
+    /// card's shorter side, 0.2..2 m); the software renderer draws the card.
+    Decal,
 }
 
 /// Fog-of-war style visibility mask on the world XZ plane: a cone (sector)

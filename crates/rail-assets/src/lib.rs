@@ -12,8 +12,10 @@
 //! Loading allocates and runs outside the frame loop.
 #![forbid(unsafe_code)]
 
+pub mod exe_icon;
 pub mod gltf;
 pub mod inflate;
+pub mod model_import;
 pub mod obj;
 pub mod pack;
 pub mod png;

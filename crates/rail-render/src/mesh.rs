@@ -27,6 +27,11 @@ pub struct Mesh {
     /// Parts drawn with their own material (a model's materials). Empty:
     /// the whole mesh is one surface with the node's material.
     pub surfaces: Vec<SubMesh>,
+    /// Tangent per vertex for normal maps (xyz: the direction of +u, w: ±1
+    /// as glTF: bitangent = w × (normal × tangent) points up in the image,
+    /// where a normal map's green points). Empty: none
+    /// (the GPU makes them when it uploads the mesh, `compute_tangents`).
+    pub tangents: Vec<rail_math::Vec4>,
 }
 
 /// Triangles `indices[first .. first + count]` of a mesh.
@@ -108,8 +113,81 @@ impl Mesh {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
+    /// A 1 × 1 card in the XY plane, centered, facing +Z (with a back face):
+    /// the whole image on it, top-left at (-0.5, 0.5). Sprite3D, Label3D.
+    pub fn card() -> Self {
+        let (bl, br, tr, tl) = (Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0), Vec3::new(-0.5, 0.5, 0.0));
+        let mut m = Mesh::new();
+        m.push_quad(bl, br, tr, tl, Vec3::ONE);
+        // The back shows the image mirrored, like a card seen from behind.
+        m.push_quad(br, bl, tl, tr, Vec3::ONE);
+        m.finish()
+    }
+
+    /// Tangents from the triangles' texture coordinates (see `tangents`):
+    /// each vertex gets the average of its triangles', made at right angles
+    /// to its normal. Vertices without usable texture coordinates get one
+    /// at right angles to the normal anyway.
+    pub fn compute_tangents(&mut self) {
+        let n = self.vertices.len();
+        let mut tan = vec![Vec3::ZERO; n];
+        let mut bit = vec![Vec3::ZERO; n];
+        for t in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let (a, b, c) = (&self.vertices[i0], &self.vertices[i1], &self.vertices[i2]);
+            let (e1, e2) = (b.pos - a.pos, c.pos - a.pos);
+            let (du1, dv1, du2, dv2) = (b.uv.x - a.uv.x, b.uv.y - a.uv.y, c.uv.x - a.uv.x, c.uv.y - a.uv.y);
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let r = 1.0 / det;
+            let sdir = (e1 * dv2 - e2 * dv1) * r;
+            let tdir = (e2 * du1 - e1 * du2) * r;
+            for i in [i0, i1, i2] {
+                tan[i] += sdir;
+                bit[i] += tdir;
+            }
+        }
+        self.tangents.clear();
+        self.tangents.reserve(n);
+        for (i, v) in self.vertices.iter().enumerate() {
+            let nn = v.normal;
+            let mut t = tan[i] - nn * nn.dot(tan[i]);
+            if t.length_sq() < 1e-12 {
+                // Any direction across the normal.
+                let side = if nn.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                t = side - nn * nn.dot(side);
+            }
+            let t = t.normalize_or_zero();
+            // glTF's convention: normal × tangent × w points up in the
+            // image (towards smaller v; `bit` points down it).
+            let w = if nn.cross(t).dot(bit[i]) < 0.0 { 1.0 } else { -1.0 };
+            self.tangents.push(rail_math::Vec4::new(t.x, t.y, t.z, w));
+        }
+    }
+
+    /// The tangents, made first if the mesh has none (or a wrong count).
+    pub fn ensure_tangents(&mut self) {
+        if self.tangents.len() != self.vertices.len() {
+            self.compute_tangents();
+        }
+    }
+
     /// Append all of `other`, transformed by offset and scale.
     pub fn append(&mut self, other: &Mesh, offset: Vec3, scale: Vec3) {
+        // Tangents stay only if both had them.
+        if self.tangents.len() == self.vertices.len() && other.tangents.len() == other.vertices.len() && !(self.vertices.is_empty() && other.vertices.is_empty()) {
+            for t in &other.tangents {
+                let d = Vec3::new(t.x * scale.x, t.y * scale.y, t.z * scale.z).normalize_or_zero();
+                self.tangents.push(rail_math::Vec4::new(d.x, d.y, d.z, t.w));
+            }
+        } else {
+            self.tangents.clear();
+        }
         let base = self.vertices.len() as u32;
         for v in &other.vertices {
             let n = Vec3::new(v.normal.x / scale.x, v.normal.y / scale.y, v.normal.z / scale.z);
@@ -140,6 +218,29 @@ impl Mesh {
         self.push_quad(p(a.x, a.y, b.z), p(b.x, a.y, b.z), p(b.x, b.y, b.z), p(a.x, b.y, b.z), colors[4]);
         // -Z
         self.push_quad(p(b.x, a.y, a.z), p(a.x, a.y, a.z), p(a.x, b.y, a.z), p(b.x, b.y, a.z), colors[5]);
+    }
+
+    /// Box-projected texture coordinates: each vertex gets the two of its
+    /// position's coordinates across its face (by the normal's largest
+    /// axis), divided by `tile` meters, so a texture repeats every `tile`
+    /// meters on any face of any size instead of stretching once over it.
+    pub fn tile_uvs(&mut self, tile: f32) {
+        if tile <= 0.0 || !tile.is_finite() {
+            return;
+        }
+        let k = 1.0 / tile;
+        for v in &mut self.vertices {
+            let (n, p) = (v.normal, v.pos);
+            let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+            v.uv = if ax >= ay && ax >= az {
+                Vec2::new(-p.z * n.x.signum(), -p.y)
+            } else if ay >= az {
+                Vec2::new(p.x, p.z * n.y.signum())
+            } else {
+                Vec2::new(p.x * n.z.signum(), -p.y)
+            } * k;
+        }
+        self.tangents.clear();
     }
 
     /// Blend vertex colors toward `color` within `radius` of `center` (model
@@ -286,5 +387,24 @@ impl Mesh {
             }
         }
         m.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_uvs_repeat_by_meters() {
+        let mut m = Mesh::cuboid(Vec3::new(2.0, 0.5, 1.0), Vec3::ONE);
+        m.tile_uvs(1.0);
+        // The top face spans 4 × 2 m: 4 × 2 repeats.
+        let top: Vec<Vec2> = m.vertices.iter().filter(|v| v.normal.y > 0.5).map(|v| v.uv).collect();
+        let span = |f: fn(&Vec2) -> f32| top.iter().map(f).fold(f32::MIN, f32::max) - top.iter().map(f).fold(f32::MAX, f32::min);
+        assert!((span(|u| u.x) - 4.0).abs() < 1e-5 && (span(|u| u.y) - 2.0).abs() < 1e-5);
+        // No face is mirrored, so normal maps stay right on every side.
+        m.ensure_tangents();
+        let w: Vec<f32> = m.tangents.iter().map(|t| t.w).collect();
+        assert!(w.iter().all(|&x| x == w[0]), "{w:?}");
     }
 }

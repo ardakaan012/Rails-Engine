@@ -13,7 +13,8 @@ use rail_render::{MeshHandle, MeshStore};
 use rail_scene::{Instance, MeshLibrary, Name, NodeId, NodeKind, Prefab, PrefabNode, SceneDoc, SceneResources, SceneTree, Transform};
 use std::path::{Path, PathBuf};
 
-const CAPACITY: usize = 4096;
+/// Most nodes an open scene holds (instanced scenes counted in), as the game.
+const CAPACITY: usize = 16384;
 const UNDO_LIMIT: usize = 300;
 /// Why a node of an instanced scene cannot be changed here.
 pub const FROZEN: &str = "this node comes from an instanced scene: change it in that scene's file (Open in the Inspector), or use Make Local";
@@ -135,9 +136,16 @@ pub struct EditScene {
     pub particle_tick: u64,
     /// What particles are drawn with (made on the first preview step).
     pub particle_look: Option<rail_scene::ParticleLook>,
+    /// The card mesh and font atlas for Sprite3D/Label3D (made by
+    /// `prepare_cards` the first time the scene has one).
+    pub cards: Option<(rail_render::MeshHandle, Option<rail_render::TextureHandle>)>,
+    /// The scene revision the SkeletonIK3D preview was last made for.
+    ik_preview_rev: u64,
     /// A NavigationRegion3D baked for the editor: (region, scene revision,
     /// the map, its outline). Baked again when the scene changes.
     nav_preview: Option<NavPreview>,
+    /// LightmapGI: the shown bake, a bake on its way (see `lightmap`).
+    pub lightmaps: crate::lightmap::LightmapState,
 }
 
 /// A baked NavigationRegion3D for the editor: (region, scene revision,
@@ -240,7 +248,10 @@ impl EditScene {
             particle_preview: true,
             particle_tick: 0,
             particle_look: None,
+            cards: None,
+            ik_preview_rev: 0,
             nav_preview: None,
+            lightmaps: Default::default(),
             watch: rail_assets::FileWatcher::new(0.0),
             watch_timer: 0.0,
             reported_missing: Vec::new(),
@@ -724,6 +735,76 @@ impl EditScene {
         }
     }
 
+    /// The SkeletonIK3D children of preview skin `i` turn its bones toward
+    /// their targets (after the clip's pose, as in the game).
+    fn apply_preview_ik(&mut self, i: usize) {
+        let node = self.preview_skins[i].node;
+        let Some(mesh_global) = self.tree.global(node) else { return };
+        let to_model = mesh_global.inverse();
+        for c in self.children(node) {
+            let Some(cn) = self.tree.get(c) else { continue };
+            let NodeKind::BoneIK { ik } = cn.kind else { continue };
+            if !cn.visible_in_tree() || ik.influence <= 0.0 {
+                continue;
+            }
+            let Some(target) = self.tree.get_node(c, ik.target.as_str()).and_then(|t| self.tree.global(t)) else { continue };
+            let t = to_model * target;
+            let pole = (!ik.pole.as_str().is_empty()).then(|| self.tree.get_node(c, ik.pole.as_str()).and_then(|p| self.tree.global(p))).flatten().map(|p| (to_model * p).transform_point(Vec3::ZERO));
+            let rot = ik.use_target_rotation.then(|| rail_render::anim::rotation_of(&t));
+            let s = &mut self.preview_skins[i];
+            let Some(sk) = s.model.skeleton.as_ref() else { continue };
+            let Some(tip) = sk.find(ik.tip.as_str()) else { continue };
+            sk.two_bone_ik(&mut s.pose, tip, t.transform_point(Vec3::ZERO), pole, rot, ik.influence);
+        }
+    }
+
+    /// Show SkeletonIK3D nodes at work in the editor's views while no
+    /// animation is previewed: the model in its rest pose with the IK
+    /// applied (moving the target updates it). True when it was redone.
+    pub fn preview_ik(&mut self) -> bool {
+        if self.animator_preview.is_some() || self.revision == self.ik_preview_rev {
+            return false;
+        }
+        let skinned: Vec<NodeId> = self
+            .tree
+            .iter()
+            .filter(|(_, n)| matches!(n.kind, NodeKind::BoneIK { ik } if ik.influence > 0.0) && n.visible_in_tree())
+            .filter_map(|(_, n)| n.parent())
+            .collect();
+        if skinned.is_empty() {
+            self.ik_preview_rev = self.revision;
+            return false;
+        }
+        for s in &mut self.preview_skins {
+            s.touched = false;
+        }
+        for node in skinned {
+            // Made like a clip preview's copy, from the rest pose.
+            let Some(NodeKind::MeshInstance { mesh, .. }) = self.kind_of(node) else { continue };
+            let si = match self.preview_skins.iter().position(|s| s.node == node) {
+                Some(i) => i,
+                None => {
+                    let Some(model) = self.lib.model_of(mesh).filter(|m| m.skeleton.is_some()) else { continue };
+                    let mut rest = model.rest_mesh();
+                    if let Some(shared) = self.meshes.get(mesh) {
+                        rest.surfaces.clone_from(&shared.surfaces);
+                    }
+                    let own = self.meshes.add(rest);
+                    self.preview_skins.push(PreviewSkin { node, source: mesh, own, model, pose: rail_render::Pose::default(), palette: Vec::new(), touched: false });
+                    self.preview_skins.len() - 1
+                }
+            };
+            let s = &mut self.preview_skins[si];
+            if let Some(sk) = s.model.skeleton.as_ref() {
+                s.pose = sk.rest_pose();
+                s.touched = true;
+            }
+        }
+        self.pose_preview_skins();
+        self.ik_preview_rev = self.revision;
+        true
+    }
+
     /// Skin the touched preview meshes, show them on their nodes, and put
     /// their BoneAttachment3D children on the bones.
     fn pose_preview_skins(&mut self) {
@@ -741,6 +822,7 @@ impl EditScene {
             if !self.preview.iter().any(|p| p.0 == node) {
                 self.preview.push((node, *n.local(), n.visible, n.kind));
             }
+            self.apply_preview_ik(i);
             let s = &mut self.preview_skins[i];
             if let Some(sk) = s.model.skeleton.as_ref() {
                 sk.palette(&s.pose, &mut s.palette);
@@ -811,6 +893,38 @@ impl EditScene {
             ap.time = time;
         }
         self.preview_clip(root, &clip, time);
+        true
+    }
+
+    /// Make the card mesh (and the font atlas, for Label3D) the views draw
+    /// Sprite3D and Label3D with. Cheap once they exist.
+    pub fn prepare_cards(&mut self) {
+        let has = |t: &SceneTree, labels: bool| t.iter().any(|(_, n)| if labels { matches!(n.kind, NodeKind::Label3D { .. }) } else { matches!(n.kind, NodeKind::Sprite3D { .. } | NodeKind::Label3D { .. } | NodeKind::Decal { .. }) });
+        if self.cards.is_none() {
+            if !has(&self.tree, false) {
+                return;
+            }
+            self.cards = Some((self.meshes.add(rail_render::Mesh::card()), None));
+        }
+        if let Some((card, None)) = self.cards {
+            if has(&self.tree, true) {
+                let atlas = self.lib.add_texture(rail_ui::SdfFont::builtin().atlas_image());
+                self.cards = Some((card, Some(atlas)));
+            }
+        }
+    }
+
+    /// Put PathFollow3D nodes where their Progress says, so the views show
+    /// them on their path. True when one moved (the views should redraw).
+    pub fn place_path_follows(&mut self) -> bool {
+        if !self.tree.iter().any(|(_, n)| matches!(n.kind, NodeKind::PathFollow3D { .. })) {
+            return false;
+        }
+        if rail_scene::update_path_follows(&mut self.tree) == 0 {
+            return false;
+        }
+        self.tree.update_transforms();
+        self.particle_tick += 1;
         true
     }
 
@@ -1065,7 +1179,12 @@ impl EditScene {
         self.tree.get(id).map(|n| n.name.as_str()).unwrap_or("")
     }
 
+    /// What the node really is: an animation or IK preview may show it
+    /// with another mesh for now, but edits start from the real kind.
     pub fn kind_of(&self, id: NodeId) -> Option<NodeKind> {
+        if let Some(p) = self.preview.iter().find(|p| p.0 == id) {
+            return self.tree.get(id).map(|_| p.3);
+        }
         self.tree.get(id).map(|n| n.kind)
     }
 
@@ -1162,8 +1281,9 @@ impl EditScene {
             return Err(format!("{rel}: file not found"));
         }
         // Materials imported for it (see `import_model_files`): one per part.
-        if let Some(list) = crate::model_import::read_model(&self.base, &rel).and_then(|m| crate::model_import::existing_materials(&self.base, &rel, &m)) {
-            desc = Value::Tuple(Some("Gltf".into()), vec![Value::str(&rel), Value::List(list.iter().map(|p| Value::str(p)).collect())]);
+        if let Some(list) = crate::model_import::existing_materials_any(&self.base, &rel) {
+            let kind = if rel.to_ascii_lowercase().ends_with(".obj") { "Obj" } else { "Gltf" };
+            desc = Value::Tuple(Some(kind.into()), vec![Value::str(&rel), Value::List(list.iter().map(|p| Value::str(p)).collect())]);
         }
         self.lib.bind(&mut self.meshes).mesh(&rel, Some(&desc))
     }
@@ -1209,6 +1329,21 @@ impl EditScene {
     /// twice a second (`dt`: seconds since the last call) and load the ones
     /// that changed on disk. Returns messages for the Output panel (empty
     /// when nothing happened; no allocation then).
+    /// Build again the meshes that come from a model file (or its
+    /// `.import` / `.bonemap`), now. Returns messages for the log.
+    pub fn reload_model_file(&mut self, path: &str) -> Vec<String> {
+        self.end_preview();
+        let mut out = Vec::new();
+        for p in [path.to_string(), rail_assets::model_import::sidecar_path(path)] {
+            match self.lib.reload_file(&mut self.meshes, &p) {
+                Ok(0) => {}
+                Ok(_) => self.revision += 1,
+                Err(e) => out.push(format!("ERROR: {e}")),
+            }
+        }
+        out
+    }
+
     pub fn poll_files(&mut self, dt: f64) -> Vec<String> {
         let mut out = Vec::new();
         self.watch_timer += dt;
@@ -1429,7 +1564,7 @@ impl EditScene {
             .map(|i| if i == 1 { format!("{stem}.rmat") } else { format!("{stem}_{i}.rmat") })
             .find(|f| !dir.join(f).exists())
             .expect("unbounded");
-        let text = rail_scene::material_to_ron(&rail_render::Material::default(), "", "");
+        let text = rail_scene::material_to_ron(&rail_render::Material::default(), &rail_scene::MaterialTextures::default());
         std::fs::write(dir.join(&file), text).map_err(|e| format!("materials/{file}: {e}"))?;
         Ok(format!("materials/{file}"))
     }
@@ -1598,6 +1733,8 @@ impl EditScene {
             NewNode::Camera3D => Transform::new(Vec3::new(0.0, 1.5, 5.0), crate::euler::from_euler(Vec3::new(-0.25, 0.0, 0.0)), Vec3::ONE),
             NewNode::DirectionalLight3D => Transform::new(Vec3::new(0.0, 4.0, 0.0), crate::euler::from_euler(crate::euler::to_radians(Vec3::new(-50.0, 30.0, 0.0))), Vec3::ONE),
             NewNode::OmniLight3D => Transform::from_pos(Vec3::new(0.0, 2.0, 0.0)),
+            // Shines down at the origin.
+            NewNode::SpotLight3D => Transform::new(Vec3::new(0.0, 4.0, 0.0), crate::euler::from_euler(Vec3::new(-std::f32::consts::FRAC_PI_2, 0.0, 0.0)), Vec3::ONE),
             // A sprite added to the top of a 2D scene starts in the middle of
             // the 1280×720 game area, where it shows in the game window.
             NewNode::Sprite2D | NewNode::AnimatedSprite2D | NewNode::Camera2D | NewNode::Particles2D | NewNode::StaticBody2D | NewNode::RigidBody2D | NewNode::KinematicBody2D | NewNode::Area2D if parent == self.root => Transform::from_pos(Vec3::new(640.0, 360.0, 0.0)),
@@ -1610,8 +1747,17 @@ impl EditScene {
         self.one_shot();
         let id = self.tree.add(parent, &name, kind, local).ok_or("could not add the node")?;
         // Text controls start with their type name as text.
-        if let NewNode::Control(t @ ("Label" | "Button")) = what {
+        if let NewNode::Control(t @ ("Label" | "Button" | "CheckBox")) = what {
             self.tree.set_text(id, t);
+        }
+        if let NewNode::Path3D = what {
+            self.tree.set_text(id, "0 0 0\n0 0 -4\n4 0 -8");
+        }
+        if let NewNode::Label3D = what {
+            self.tree.set_text(id, "Label3D");
+        }
+        if let NewNode::Control("OptionButton") = what {
+            self.tree.set_text(id, "Low\nMedium\nHigh");
         }
         // A body needs a shape to collide: give it one (Godot warns instead).
         if what.is_body() {
@@ -2395,6 +2541,73 @@ mod tests {
     }
 
     #[test]
+    fn model_import_settings_scale_and_turn_skinned_models() {
+        let dir = std::env::temp_dir().join(format!("rail-edit-modelimport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), SKINNED_GLTF).unwrap();
+        let mut s = EditScene::new(SceneTemplate::ThreeD, &dir);
+        let root = s.root;
+        let hero = s.add_model(root, "hero.gltf", Vec3::ZERO).unwrap();
+        let vertex = |s: &EditScene| {
+            let NodeKind::MeshInstance { mesh, .. } = s.tree.get(hero).unwrap().kind else { panic!() };
+            s.meshes.get(mesh).unwrap().vertices[1].pos
+        };
+        assert!((vertex(&s) - Vec3::new(1.0, 2.0, 0.0)).length() < 1e-4);
+        let path = dir.join("hero.gltf").to_string_lossy().into_owned();
+        // Twice the size: the skinned mesh grows with its skeleton.
+        rail_assets::model_import::ModelImport { scale: 2.0, up: rail_assets::model_import::UpAxis::Y }.write(&path).unwrap();
+        assert!(s.reload_model_file(&path).is_empty());
+        assert!((vertex(&s) - Vec3::new(2.0, 4.0, 0.0)).length() < 1e-4, "{:?}", vertex(&s));
+        // Z up: what pointed up along +Z... here +Y turns to -Z.
+        rail_assets::model_import::ModelImport { scale: 1.0, up: rail_assets::model_import::UpAxis::Z }.write(&path).unwrap();
+        assert!(s.reload_model_file(&path).is_empty());
+        assert!((vertex(&s) - Vec3::new(1.0, 0.0, -2.0)).length() < 1e-4, "{:?}", vertex(&s));
+        // Back to the defaults: the .import file goes away.
+        rail_assets::model_import::ModelImport::default().write(&path).unwrap();
+        assert!(!dir.join("hero.gltf.import").exists());
+        s.reload_model_file(&path);
+        assert!((vertex(&s) - Vec3::new(1.0, 2.0, 0.0)).length() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ik_preview_shows_a_copy_and_keeps_the_scene() {
+        let dir = std::env::temp_dir().join(format!("rail-edit-ikprev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), SKINNED_GLTF).unwrap();
+        let mut s = EditScene::new(SceneTemplate::ThreeD, &dir);
+        let root = s.root;
+        let hero = s.add_model(root, "hero.gltf", Vec3::ZERO).unwrap();
+        let ik = s.add_node(hero, NewNode::SkeletonIK3D).unwrap();
+        let target = s.add_node(root, NewNode::Node3D).unwrap();
+        let k = s.fresh_key();
+        let Some(NodeKind::BoneIK { ik: mut settings }) = s.kind_of(ik) else { panic!() };
+        settings.tip = rail_scene::Name::new("tip");
+        settings.target = rail_scene::Name::new(&format!("../../{}", s.name_of(target)));
+        settings.influence = 1.0;
+        s.set_kind(ik, NodeKind::BoneIK { ik: settings }, k);
+        s.end_change();
+        let saved = s.to_ron();
+        let real = s.kind_of(hero);
+        assert!(s.preview_ik(), "a skinned model with an IK: previewed");
+        assert!(!s.preview_ik(), "nothing changed since: not redone");
+        assert!(s.previewing());
+        assert_ne!(Some(s.tree.get(hero).unwrap().kind), real, "the view shows a posed copy");
+        assert_eq!(s.kind_of(hero), real, "edits start from the real mesh");
+        assert_eq!(s.to_ron(), saved, "the scene file does not change");
+        // Moving the target: done again.
+        let mut t = s.local(target);
+        t.pos = Vec3::new(0.5, 1.0, 0.0);
+        let k = s.fresh_key();
+        s.set_local(target, t, k);
+        s.end_change();
+        assert!(s.preview_ik());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn animator_preview_poses_skinned_models_in_the_editor() {
         let dir = std::env::temp_dir().join(format!("rail-edit-animprev-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2416,7 +2629,8 @@ mod tests {
         s.end_change();
         let saved = s.to_ron();
         let tip_vertex = |s: &EditScene| {
-            let Some(NodeKind::MeshInstance { mesh, .. }) = s.kind_of(hero) else { panic!() };
+            // What the view shows (kind_of is the real, saved kind).
+            let NodeKind::MeshInstance { mesh, .. } = s.tree.get(hero).unwrap().kind else { panic!() };
             s.meshes.get(mesh).unwrap().vertices[1].pos
         };
         let sword_at = |s: &EditScene| s.global(sword).transform_point(Vec3::ZERO);

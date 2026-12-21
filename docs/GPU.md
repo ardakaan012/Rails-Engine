@@ -85,3 +85,12 @@ then the same scene with the modern look and a normal-mapped slab
 (`gpu_check_modern_gpu.png` / `_soft.png`),
 writes `gpu_check_soft.png` and `gpu_check_gpu.png`, prints the time per
 frame of each and how much the images differ, and ends with OK or FAIL.
+
+## Many copies of the same prop
+
+Opaque meshes are drawn sorted by mesh, part and texture, so the copies of
+one prop anywhere in the scene (every tree of a kind, every fence piece of
+an instanced scene, the same rock under different parents) go to the GPU as
+one instanced draw. See-through meshes keep the order the scene gives them,
+after the opaque ones. Nothing to set up: build levels from instanced
+scenes and the repeats are cheap.

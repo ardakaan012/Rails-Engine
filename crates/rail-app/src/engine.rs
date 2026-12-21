@@ -209,6 +209,13 @@ impl Engine {
     }
 
     /// The GPU shows frames in the window itself (see `present_gpu`).
+    /// VSync for a GPU that draws straight to the window.
+    pub fn set_vsync(&mut self, on: bool) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.set_vsync(on);
+        }
+    }
+
     pub fn presents(&self) -> bool {
         self.gpu.as_ref().is_some_and(|g| g.presents())
     }

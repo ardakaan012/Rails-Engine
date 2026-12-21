@@ -458,6 +458,10 @@ fn apply_color(app: &mut EditorApp, target: &ColorTarget, c: Rgba, key: u64, app
                     Some(NodeKind::Sprite2D { texture, size, sheet, .. }) => NodeKind::Sprite2D { texture, size, color: rgb, sheet },
                     Some(NodeKind::AnimatedSprite2D { texture, size, sheet, frames, playback, .. }) => NodeKind::AnimatedSprite2D { texture, size, color: rgb, sheet, frames, playback },
                     Some(NodeKind::Light { intensity, range, shadow, .. }) => NodeKind::Light { color: rgb, intensity, range, shadow },
+                    Some(NodeKind::SpotLight { intensity, range, angle, shadow, .. }) => NodeKind::SpotLight { color: rgb, intensity, range, angle, shadow },
+                    Some(NodeKind::Sprite3D { texture, pixel_size, billboard, sheet, .. }) => NodeKind::Sprite3D { texture, pixel_size, color: rgb, billboard, sheet },
+                    Some(NodeKind::Label3D { font_size, pixel_size, billboard, .. }) => NodeKind::Label3D { font_size, pixel_size, color: rgb, billboard },
+                    Some(NodeKind::Decal { texture, size, sheet, .. }) => NodeKind::Decal { texture, size, color: rgb, sheet },
                     _ => continue,
                 };
                 app.scene.set_kind(id, kind, key);
@@ -548,6 +552,7 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
     let mut ui_tex_change: Option<Option<String>> = None;
     // WorldEnvironment: panorama image chosen (Some(None) = the gradient).
     let mut sky_change: Option<Option<String>> = None;
+    let mut lut_change: Option<Option<String>> = None;
     // AudioSource: sound file chosen (Some(None) = none); preview to start
     // (Some(Some)) or stop (Some(None)).
     let mut audio_change: Option<Option<String>> = None;
@@ -575,6 +580,9 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
     let mut tiles_tex: Option<Option<String>> = None;
     let mut tile_solid: Option<(u16, bool)> = None;
     let mut tiles_clear = false;
+    // LightmapGI: Bake / Cancel pressed.
+    let mut lightmap_bake: Option<rail_scene::lightmap::LightmapSettings> = None;
+    let mut lightmap_cancel = false;
     match &mut new_kind {
         NodeKind::MeshInstance { tint, shading, .. } => {
             let current = app.scene.primitive_of(id);
@@ -659,6 +667,12 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                 }
             });
             let mat_cur = app.scene.material_of(id);
+            // The texture slots the material fills (shown under it).
+            let mat_maps: Option<String> = mat_cur.as_deref().and_then(|p| app.scene.lib.material(p).ok()).and_then(|h| app.scene.lib.materials().get(h).copied()).map(|m| {
+                let slots = [("color", m.albedo_texture.is_some()), ("normal", m.normal_texture.is_some()), ("metal/rough", m.metal_rough_texture.is_some()), ("occlusion", m.occlusion_texture.is_some()), ("emission", m.emission_texture.is_some())];
+                let on: Vec<&str> = slots.iter().filter(|s| s.1).map(|s| s.0).collect();
+                if on.is_empty() { "Textures: none".to_string() } else { format!("Textures: {}", on.join(", ")) }
+            });
             let mat_files: Vec<String> = app.files.iter().filter(|f| f.rel.ends_with(".rmat") && !f.is_dir()).map(|f| f.rel.clone()).collect();
             let (tint_v, default_tint, shading_default) = match defaults {
                 NodeKind::MeshInstance { tint: dt, shading: ds, .. } => (*tint, dt, ds),
@@ -672,6 +686,8 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                         Shading::Flat => "Flat",
                         Shading::Vertex => "Smooth",
                         Shading::Unlit => "Unlit",
+                        Shading::Baked => "Baked",
+                        Shading::Decal => "Decal",
                     };
                     egui::ComboBox::from_id_salt("shading").selected_text(name(*shading)).show_ui(ui, |ui| {
                         for s in [Shading::Flat, Shading::Vertex, Shading::Unlit] {
@@ -719,6 +735,9 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                 );
                 if a == RowAction::Reset {
                     mat_change = Some(None);
+                }
+                if let Some(t) = &mat_maps {
+                    ui.label(RichText::new(t).small().color(theme::text_dim())).on_hover_text("PBR texture slots of this material (color, normal, metallic-roughness, occlusion, emission). Edit them with the pencil button (Material editor).");
                 }
             });
         }
@@ -790,22 +809,419 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                         }
                     });
                     num_reset(a, range, drange, &mut k, |v| v as f32);
+                }
+                let tip = if omni {
+                    "Things cast shadows in this light all around it (GPU renderer: up to 16 shadow maps for the omni and spot lights nearest the camera; an omni light takes 6 of them)."
                 } else {
-                    let a = rows.row(ui, "Shadow", "Things cast shadows in this sun's light (up to 40 m from the camera). Costs some speed on the software renderer.", None, *shadow, |ui| {
-                        let r = ui.checkbox(shadow, "");
+                    "Things cast shadows in this sun's light (up to 40 m from the camera). Costs some speed on the software renderer."
+                };
+                let a = rows.row(ui, "Shadow", tip, None, *shadow, |ui| {
+                    let r = ui.checkbox(shadow, "");
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                });
+                if a == RowAction::Reset {
+                    *shadow = false;
+                    k = Some(2);
+                }
+            });
+        }
+        NodeKind::Sprite3D { pixel_size, color, billboard, sheet, .. } => {
+            let tex_path = app.scene.sprite3d_texture_path(id);
+            let pngs: Vec<String> = app.files.iter().filter(|f| !f.is_dir() && f.rel.to_ascii_lowercase().ends_with(".png")).map(|f| f.rel.clone()).collect();
+            let color_v = *color;
+            section(ui, type_name, "sprite3d", "Sprite3D", &filter, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Texture").on_hover_text("The image shown (PNG). Drop a PNG here.");
+                    let r = egui::ComboBox::from_id_salt("sprite3d_tex").width(170.0).selected_text(tex_path.clone().unwrap_or_else(|| "(none)".into())).show_ui(ui, |ui| {
+                        if ui.selectable_label(tex_path.is_none(), "(none)").clicked() {
+                            ui_tex_change = Some(None);
+                        }
+                        for p in &pngs {
+                            if ui.selectable_label(tex_path.as_deref() == Some(p.as_str()), p.as_str()).clicked() {
+                                ui_tex_change = Some(Some(p.clone()));
+                            }
+                        }
+                    });
+                    if let Some(path) = r.response.dnd_release_payload::<String>() {
+                        if path.to_ascii_lowercase().ends_with(".png") {
+                            ui_tex_change = Some(Some(path.to_string()));
+                        }
+                    }
+                });
+                color_row(app, ui, ColorTarget::Node(id), "Modulate", "Multiplies the image's colors.", v3(color_v), v3(Vec3::ONE), false, &[]);
+                let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+                let mut v = *pixel_size as f64;
+                let a = rows.row(ui, "Pixel Size", "Meters per image pixel (0.01: a 100 px image is 1 m wide).", Some(PropValue::Num(v)), *pixel_size != 0.01, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::Meters, 0.0005).range(0.00001, 10.0).decimals(4), 90.0);
+                    if r.changed() {
+                        *pixel_size = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, pixel_size, 0.01, &mut k, |v| (v as f32).max(0.00001));
+                let r = ui.checkbox(billboard, "Billboard").on_hover_text("Always turns to face the camera.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+                for (label, val, tip) in [("H Frames", &mut sheet.hframes, "Frames across the image (a sprite sheet)."), ("V Frames", &mut sheet.vframes, "Frames down the image.")] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let r = ui.add(egui::DragValue::new(val).speed(0.05).range(1..=256)).on_hover_text(tip);
                         if r.changed() {
                             k = Some(r.id.value());
                         }
                     });
-                    if a == RowAction::Reset {
-                        *shadow = false;
-                        k = Some(2);
+                }
+                let max = sheet.hframes.saturating_mul(sheet.vframes).saturating_sub(1);
+                ui.horizontal(|ui| {
+                    ui.label("Frame");
+                    let r = ui.add(egui::DragValue::new(&mut sheet.frame).speed(0.05).range(0..=max));
+                    if r.changed() {
+                        k = Some(r.id.value());
                     }
+                });
+                let r = ui.checkbox(&mut sheet.flip_h, "Flip H");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+            });
+        }
+        NodeKind::Decal { size, color, sheet, .. } => {
+            let tex_path = app.scene.sprite3d_texture_path(id);
+            let pngs: Vec<String> = app.files.iter().filter(|f| !f.is_dir() && f.rel.to_ascii_lowercase().ends_with(".png")).map(|f| f.rel.clone()).collect();
+            let color_v = *color;
+            section(ui, type_name, "decal", "Decal", &filter, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Texture").on_hover_text("The image laid on the surface (PNG). Drop a PNG here.");
+                    let r = egui::ComboBox::from_id_salt("decal_tex").width(170.0).selected_text(tex_path.clone().unwrap_or_else(|| "(none)".into())).show_ui(ui, |ui| {
+                        if ui.selectable_label(tex_path.is_none(), "(none)").clicked() {
+                            ui_tex_change = Some(None);
+                        }
+                        for p in &pngs {
+                            if ui.selectable_label(tex_path.as_deref() == Some(p.as_str()), p.as_str()).clicked() {
+                                ui_tex_change = Some(Some(p.clone()));
+                            }
+                        }
+                    });
+                    if let Some(path) = r.response.dnd_release_payload::<String>() {
+                        if path.to_ascii_lowercase().ends_with(".png") {
+                            ui_tex_change = Some(Some(path.to_string()));
+                        }
+                    }
+                });
+                color_row(app, ui, ColorTarget::Node(id), "Modulate", "Multiplies the image's colors.", v3(color_v), v3(Vec3::ONE), false, &[]);
+                ui.horizontal(|ui| {
+                    ui.label("Size (m)").on_hover_text("Width (X) and length (Z) on the surface.");
+                    for v in [&mut size.x, &mut size.y] {
+                        let r = ui.add(egui::DragValue::new(v).speed(0.02).range(0.001..=1000.0).max_decimals(3));
+                        if r.changed() {
+                            k = Some(r.id.value());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Opacity").on_hover_text("How see-through the whole decal is. The image's own transparent pixels are cut out.");
+                    let r = ui.add(egui::Slider::new(&mut sheet.opacity, 0.0..=1.0));
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                });
+                for (label, val) in [("H Frames", &mut sheet.hframes), ("V Frames", &mut sheet.vframes)] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let r = ui.add(egui::DragValue::new(val).speed(0.05).range(1..=256));
+                        if r.changed() {
+                            k = Some(r.id.value());
+                        }
+                    });
+                }
+                let max = sheet.hframes.saturating_mul(sheet.vframes).saturating_sub(1);
+                ui.horizontal(|ui| {
+                    ui.label("Frame");
+                    let r = ui.add(egui::DragValue::new(&mut sheet.frame).speed(0.05).range(0..=max));
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                });
+            });
+        }
+        NodeKind::Ragdoll { mass, thickness } => {
+            let ok = !app.scene.bones_for_attachment(id).is_empty();
+            section(ui, type_name, "ragdoll", "Ragdoll3D", &filter, |ui| {
+                if !ok {
+                    ui.colored_label(theme::warning(), "Put this node under an animated (skinned) MeshInstance3D.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Mass (kg)").on_hover_text("Of the whole body; each bone gets a share by its length.");
+                    let r = ui.add(egui::DragValue::new(mass).speed(0.5).range(0.1..=10000.0));
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Thickness").on_hover_text("How thick the bones' capsules are (1: about a third of each bone's length, 4–14 cm).");
+                    let r = ui.add(egui::DragValue::new(thickness).speed(0.01).range(0.1..=5.0));
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                });
+                ui.label(egui::RichText::new("Scripts: start_simulation(), stop_simulation(), is_simulating(), apply_impulse(Vec3).").small().color(theme::text_dim()));
+            });
+        }
+        NodeKind::MultiMesh { count, extent, seed, scale_min, scale_max, random_yaw, thin_start, thin_end } => {
+            let templates = app.scene.tree.children(id).filter(|c| matches!(app.scene.kind_of(*c), Some(NodeKind::MeshInstance { .. }))).count();
+            section(ui, type_name, "multimesh", "MultiMeshInstance3D", &filter, |ui| {
+                if templates == 0 {
+                    ui.colored_label(theme::warning(), "Add a MeshInstance3D under this node: it is what gets repeated.");
+                }
+                let row = |ui: &mut egui::Ui, label: &str, tip: &str, w: egui::DragValue| -> Option<u64> {
+                    ui.horizontal(|ui| {
+                        ui.label(label).on_hover_text(tip);
+                        let r = ui.add(w);
+                        r.changed().then(|| r.id.value())
+                    })
+                    .inner
+                };
+                if let Some(x) = row(ui, "Count", "How many copies (of each child mesh).", egui::DragValue::new(count).speed(1.0).range(0..=rail_scene::MAX_MULTIMESH)) {
+                    k = Some(x);
+                }
+                ui.label("Area (half size, m)").on_hover_text("Copies are scattered from -x..x, -y..y, -z..z around the node. Y 0: all on the node's ground.");
+                ui.horizontal(|ui| {
+                    for v in [&mut extent.x, &mut extent.y, &mut extent.z] {
+                        let r = ui.add(egui::DragValue::new(v).speed(0.1).range(0.0..=10000.0).max_decimals(2));
+                        if r.changed() {
+                            k = Some(r.id.value());
+                        }
+                    }
+                });
+                if let Some(x) = row(ui, "Seed", "Another number gives other places.", egui::DragValue::new(seed).speed(1.0)) {
+                    k = Some(x);
+                }
+                if let Some(x) = row(ui, "Scale Min", "Smallest size of a copy.", egui::DragValue::new(scale_min).speed(0.01).range(0.001..=100.0)) {
+                    k = Some(x);
+                }
+                if let Some(x) = row(ui, "Scale Max", "Largest size of a copy.", egui::DragValue::new(scale_max).speed(0.01).range(0.001..=100.0)) {
+                    k = Some(x);
+                }
+                if *scale_max < *scale_min {
+                    *scale_max = *scale_min;
+                }
+                let r = ui.checkbox(random_yaw, "Random Turn").on_hover_text("Each copy turned a random amount round Y.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+                if let Some(x) = row(ui, "Thin From (m)", "Copies start thinning out this far from the camera.", egui::DragValue::new(thin_start).speed(0.5).range(0.0..=10000.0)) {
+                    k = Some(x);
+                }
+                if let Some(x) = row(ui, "Thin To (m)", "No copies past this distance from the camera. 0: never thin out.", egui::DragValue::new(thin_end).speed(0.5).range(0.0..=10000.0)) {
+                    k = Some(x);
+                }
+                if *thin_end > 0.0 && *thin_end < *thin_start {
+                    *thin_end = *thin_start;
+                }
+            });
+        }
+        NodeKind::Path3D { closed } => {
+            let mut pts = rail_scene::path::parse_points(app.scene.tree.text(id));
+            let before = pts.clone();
+            let len = rail_scene::BakedPath::new(&pts, *closed).length();
+            section(ui, type_name, "path3d", "Path3D", &filter, |ui| {
+                let r = ui.checkbox(closed, "Closed").on_hover_text("Join the last point back to the first (a loop).");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+                ui.label(format!("Length: {len:.2} m"));
+                ui.label("Points (in the node's space)").on_hover_text("The line goes smoothly through every point, in order.");
+                let mut remove = None;
+                let mut insert = None;
+                for (i, p) in pts.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{i}"));
+                        for v in [&mut p.x, &mut p.y, &mut p.z] {
+                            ui.add(egui::DragValue::new(v).speed(0.05).max_decimals(3));
+                        }
+                        if ui.small_button("+").on_hover_text("Add a point after this one").clicked() {
+                            insert = Some(i);
+                        }
+                        if ui.small_button(icons::DELETE).on_hover_text("Remove this point").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = insert {
+                    // Halfway to the next point; after the last one, one
+                    // more step the same way (2 m along -Z for a single one).
+                    let a = pts[i];
+                    let p = match (pts.get(i + 1), i.checked_sub(1).map(|j| pts[j])) {
+                        (Some(&b), _) => (a + b) * 0.5,
+                        (None, Some(prev)) => a + (a - prev),
+                        (None, None) => a + Vec3::new(0.0, 0.0, -2.0),
+                    };
+                    pts.insert(i + 1, p);
+                }
+                if let Some(i) = remove {
+                    pts.remove(i);
+                }
+                if pts.is_empty() && ui.button(format!("{} Add Point", icons::ADD)).clicked() {
+                    pts.push(Vec3::ZERO);
+                }
+            });
+            if pts != before {
+                app.scene.label_next("Edit Path");
+                let key = app.scene.fresh_key();
+                app.scene.set_text(id, &rail_scene::path::points_text(&pts), key);
+                app.scene.end_change();
+            }
+        }
+        NodeKind::PathFollow3D { progress, looping, rotate } => {
+            let len = app.scene.tree.get(id).and_then(|n| n.parent()).and_then(|p| rail_scene::baked_path(&app.scene.tree, p));
+            section(ui, type_name, "pathfollow3d", "PathFollow3D", &filter, |ui| {
+                match &len {
+                    Some(b) => {
+                        ui.label(format!("Path length: {:.2} m", b.length()));
+                    }
+                    None => {
+                        ui.colored_label(theme::warning(), "Put this node under a Path3D.");
+                    }
+                }
+                let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+                let mut v = *progress as f64;
+                let a = rows.row(ui, "Progress", "How far along the path, in meters (scripts: progress; progress_ratio is 0 to 1).", Some(PropValue::Num(v)), *progress != 0.0, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::Meters, 0.05).range(-1.0e6, 1.0e6), 90.0);
+                    if r.changed() {
+                        *progress = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, progress, 0.0, &mut k, |v| v as f32);
+                if let Some(b) = &len {
+                    let mut ratio = if b.length() > 0.0 { (*progress / b.length()).clamp(0.0, 1.0) } else { 0.0 };
+                    let r = ui.add(egui::Slider::new(&mut ratio, 0.0..=1.0).text("Ratio"));
+                    if r.changed() {
+                        *progress = ratio * b.length();
+                        k = Some(r.id.value());
+                    }
+                }
+                let r = ui.checkbox(looping, "Loop").on_hover_text("Past the end it starts again from the start.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+                let r = ui.checkbox(rotate, "Rotate").on_hover_text("Turn so -Z points along the path.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+            });
+        }
+        NodeKind::Label3D { font_size, pixel_size, color, billboard } => {
+            let color_v = *color;
+            let mut text = app.scene.tree.text(id).to_string();
+            let mut text_changed = false;
+            section(ui, type_name, "label3d", "Label3D", &filter, |ui| {
+                ui.label("Text");
+                if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY)).changed() {
+                    text_changed = true;
+                }
+                color_row(app, ui, ColorTarget::Node(id), "Color", "The color of the letters (they are not lit).", v3(color_v), v3(Vec3::ONE), false, &[]);
+                let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+                let mut v = *font_size as f64;
+                let a = rows.row(ui, "Font Size", "Height of the letters in pixels (with Pixel Size: in meters).", Some(PropValue::Num(v)), *font_size != 32.0, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::Pixels, 1.0).range(1.0, 1024.0), 90.0);
+                    if r.changed() {
+                        *font_size = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, font_size, 32.0, &mut k, |v| (v as f32).max(1.0));
+                let mut v = *pixel_size as f64;
+                let a = rows.row(ui, "Pixel Size", "Meters per pixel (0.005: 32 px letters are 16 cm tall).", Some(PropValue::Num(v)), *pixel_size != 0.005, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::Meters, 0.0005).range(0.00001, 10.0).decimals(4), 90.0);
+                    if r.changed() {
+                        *pixel_size = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, pixel_size, 0.005, &mut k, |v| (v as f32).max(0.00001));
+                let r = ui.checkbox(billboard, "Billboard").on_hover_text("Always turns to face the camera.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+            });
+            if text_changed {
+                app.scene.label_next("Change Text");
+                let key = app.scene.fresh_key();
+                app.scene.set_text(id, &text, key);
+                app.scene.end_change();
+            }
+        }
+        NodeKind::Timer { wait_time, one_shot, autostart } => {
+            let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+            section(ui, type_name, "timer", "Timer", &filter, |ui| {
+                let mut v = *wait_time as f64;
+                let a = rows.row(ui, "Wait Time", "Seconds until timeout().", Some(PropValue::Num(v)), *wait_time != 1.0, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::None, 0.05).range(0.001, 100000.0), 90.0);
+                    if r.changed() {
+                        *wait_time = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, wait_time, 1.0, &mut k, |v| v as f32);
+                let r = ui.checkbox(one_shot, "One Shot").on_hover_text("Stops after the first timeout() (else it starts again).");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+                let r = ui.checkbox(autostart, "Autostart").on_hover_text("Starts by itself when the scene starts.");
+                if r.changed() {
+                    k = Some(r.id.value());
+                }
+            });
+        }
+        NodeKind::SpotLight { color, intensity, range, angle, shadow } => {
+            let (dcolor, dint, drange, dangle) = match defaults {
+                NodeKind::SpotLight { color, intensity, range, angle, .. } => (color, intensity, range, angle),
+                _ => (Vec3::ONE, 1.0, 8.0, 30.0),
+            };
+            let color_v = *color;
+            section(ui, type_name, "light", "Light", &filter, |ui| {
+                color_row(app, ui, ColorTarget::Node(id), "Color", "The color of the light.", v3(color_v), v3(dcolor), false, &[]);
+                let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+                let mut v = *intensity as f64;
+                let a = rows.row(ui, "Energy", "How strong the light is.", Some(PropValue::Num(v)), *intensity != dint, |ui| {
+                    let r = props::slider(ui, &mut v, NumSpec::new(Unit::None, 0.01).range(0.0, 8.0).decimals(2), 0.0);
+                    if r.changed() {
+                        *intensity = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, intensity, dint, &mut k, |v| v as f32);
+                let mut v = *range as f64;
+                let a = rows.row(ui, "Range", "How far the light reaches, in meters.", Some(PropValue::Num(v)), *range != drange, |ui| {
+                    let r = props::num_field(ui, &mut v, NumSpec::new(Unit::Meters, 0.1).range(0.1, 1000.0), 90.0);
+                    if r.changed() {
+                        *range = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, range, drange, &mut k, |v| v as f32);
+                let mut v = *angle as f64;
+                let a = rows.row(ui, "Angle", "Half the opening of the cone, in degrees (the light points along -Z).", Some(PropValue::Num(v)), *angle != dangle, |ui| {
+                    let r = props::slider(ui, &mut v, NumSpec::new(Unit::None, 0.5).range(1.0, 89.0).decimals(1), 0.0);
+                    if r.changed() {
+                        *angle = v as f32;
+                        k = Some(r.id.value());
+                    }
+                });
+                num_reset(a, angle, dangle, &mut k, |v| v as f32);
+                let r = ui.checkbox(shadow, "Shadow").on_hover_text("Things in the cone cast shadows (GPU renderer and GPU view; 16 shadow maps go to the nearest omni and spot lights with shadows: a spot takes 1, an omni 6).");
+                if r.changed() {
+                    k = Some(r.id.value());
                 }
             });
         }
         NodeKind::WorldEnvironment { sky, energy, look } => {
             let pano = app.scene.sky_panorama_path(id);
+            let lut_path = app.scene.grade_lut_path(id);
             let pngs: Vec<String> = app.files.iter().filter(|f| !f.is_dir() && f.rel.to_ascii_lowercase().ends_with(".png")).map(|f| f.rel.clone()).collect();
             let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
             section(ui, type_name, "environment", "Sky", &filter, |ui| {
@@ -865,6 +1281,7 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                 num_reset(a, energy, 1.0, &mut k, |v| (v as f32).max(0.0));
             });
             look_section(ui, type_name, &mut rows, &filter, look, &mut k);
+            grade_section(ui, type_name, &mut rows, &filter, &mut look.grade, &mut k, &pngs, lut_path.as_deref(), &mut lut_change);
         }
         NodeKind::Area { half, mask } => {
             let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
@@ -1133,7 +1550,7 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                 let b = app.view2d.ui.parent_box(&app.scene, id);
                 rail_math::Vec2::new(b.w, b.h)
             };
-            let has_text = matches!(widget, Widget::Label { .. } | Widget::Button { .. });
+            let has_text = matches!(widget, Widget::Label { .. } | Widget::Button { .. } | Widget::LineEdit { .. } | Widget::CheckBox { .. } | Widget::OptionButton { .. });
             let in_container = app.scene.parent_of(id).and_then(|p| app.scene.kind_of(p)).is_some_and(|k| matches!(k, NodeKind::Control { widget, .. } if widget.is_container()));
             let pngs: Vec<String> = app.files.iter().filter(|f| !f.is_dir() && f.rel.to_ascii_lowercase().ends_with(".png")).map(|f| f.rel.clone()).collect();
             let tex_path = app.scene.ui_texture_path(id);
@@ -1360,6 +1777,67 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                             }
                         }
                     });
+                }
+                Widget::LineEdit { color: c, text_color, size, radius, max_length, secret, editable } => {
+                    color(ui, "Color", c, &mut k);
+                    color(ui, "Text Color", text_color, &mut k);
+                    num(ui, "Font Size", size, 4.0, 256.0, &mut k);
+                    num(ui, "Corner Radius", radius, 0.0, 256.0, &mut k);
+                    ui.horizontal(|ui| {
+                        ui.label("Max Length");
+                        let r = ui.add(egui::DragValue::new(max_length).speed(0.2).range(0..=10000)).on_hover_text("Most characters it takes (0: no limit).");
+                        if r.changed() {
+                            k = Some(r.id.value());
+                        }
+                    });
+                    let r = ui.checkbox(secret, "Secret").on_hover_text("Shows * instead of the letters (passwords).");
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                    let r = ui.checkbox(editable, "Editable").on_hover_text("People can type in it while the game runs.");
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                }
+                Widget::Slider { value, min, max, step, fill, back, .. } => {
+                    num(ui, "Value", value, -1e6, 1e6, &mut k);
+                    num(ui, "Min", min, -1e6, 1e6, &mut k);
+                    num(ui, "Max", max, -1e6, 1e6, &mut k);
+                    num(ui, "Step", step, 0.0, 1e6, &mut k);
+                    color(ui, "Fill", fill, &mut k);
+                    color(ui, "Background", back, &mut k);
+                }
+                Widget::CheckBox { checked, color: c, text_color, size, disabled } => {
+                    let r = ui.checkbox(checked, "Checked");
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                    color(ui, "Check Color", c, &mut k);
+                    color(ui, "Text Color", text_color, &mut k);
+                    num(ui, "Font Size", size, 4.0, 256.0, &mut k);
+                    let r = ui.checkbox(disabled, "Disabled");
+                    if r.changed() {
+                        k = Some(r.id.value());
+                    }
+                }
+                Widget::ScrollContainer { scroll, bar } => {
+                    num(ui, "Scroll", scroll, 0.0, 1e6, &mut k);
+                    color(ui, "Bar", bar, &mut k);
+                    ui.label(RichText::new("Its children are stacked in one column and clipped to its box; the wheel scrolls them.").color(theme::text_dim()));
+                }
+                Widget::OptionButton { selected, color: c, text_color, size, radius } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Selected");
+                        let r = ui.add(egui::DragValue::new(selected).speed(0.1).range(-1..=999)).on_hover_text("The chosen item (its line in Text, from 0; -1: none).");
+                        if r.changed() {
+                            k = Some(r.id.value());
+                        }
+                    });
+                    color(ui, "Color", c, &mut k);
+                    color(ui, "Text Color", text_color, &mut k);
+                    num(ui, "Font Size", size, 4.0, 256.0, &mut k);
+                    num(ui, "Corner Radius", radius, 0.0, 256.0, &mut k);
+                    ui.label(RichText::new("Items: one per line of Text.").color(theme::text_dim()));
                 }
                 Widget::VBox { separation, align: al } | Widget::HBox { separation, align: al } => {
                     num(ui, "Separation", separation, 0.0, 512.0, &mut k);
@@ -1901,6 +2379,28 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                     });
                     num_reset(a, max, 0.0, &mut k, |v| (v as f32).max(0.0));
                     ui.label(RichText::new(if *max <= 0.0 { "Keeps the distance they start at.".to_string() } else { format!("Between {:.2} and {:.2}.", min, max) }).color(theme::text_dim()));
+                } else if matches!(*joint, JointType::Hinge | JointType::Slider) && !flat {
+                    let hinge = *joint == JointType::Hinge;
+                    let lspec = if hinge { NumSpec::new(Unit::None, 1.0).range(-360.0, 360.0).decimals(1) } else { NumSpec::new(Unit::Meters, 0.01).range(-10000.0, 10000.0) };
+                    let mut v = *min as f64;
+                    let a = rows.row(ui, "Min", if hinge { "Smallest angle, in degrees (Min and Max both 0: turns freely)." } else { "How far back along X it may slide (Min and Max both 0: no limit)." }, Some(PropValue::Num(v)), *min != 0.0, |ui| {
+                        let r = props::num_field(ui, &mut v, lspec, 90.0);
+                        if r.changed() {
+                            *min = v as f32;
+                            k = Some(r.id.value());
+                        }
+                    });
+                    num_reset(a, min, 0.0, &mut k, |v| v as f32);
+                    let mut v = *max as f64;
+                    let a = rows.row(ui, "Max", if hinge { "Largest angle, in degrees." } else { "How far forward along X it may slide." }, Some(PropValue::Num(v)), *max != 0.0, |ui| {
+                        let r = props::num_field(ui, &mut v, lspec, 90.0);
+                        if r.changed() {
+                            *max = v as f32;
+                            k = Some(r.id.value());
+                        }
+                    });
+                    num_reset(a, max, 0.0, &mut k, |v| v as f32);
+                    ui.label(RichText::new(if hinge { "Turns only around the joint's Z axis (blue)." } else { "Slides only along the joint's X axis (red), without turning." }).color(theme::text_dim()));
                 } else {
                     ui.label(RichText::new("Body A (the parent) and Node B swing around each other, keeping their distance.").color(theme::text_dim()));
                 }
@@ -2202,6 +2702,77 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
                 app.scene.particle_preview = preview;
             }
         }
+        NodeKind::Lightmap { settings } => {
+            let d = rail_scene::lightmap::LightmapSettings::DEFAULT;
+            let candidates = app.scene.lightmap_candidate_count();
+            let progress = app.scene.lightmap_progress();
+            let saved = app.scene.path.is_some();
+            let status = app.scene.lightmaps.status.clone();
+            let shown = app.scene.lightmaps.maps.len();
+            let stale = app.scene.lightmaps.maps.stale.len();
+            let mut hidden = app.scene.lightmaps.hidden;
+            let mut rows = Rows { filter: &filter, clip: &mut app.insp.clip };
+            section(ui, type_name, "lightmap", "Baked Light", &filter, |ui| {
+                particle_num(&mut rows, ui, "Texel Size", "Meters per lightmap pixel. Smaller: sharper shadows and corners, but a longer bake and bigger files. (Very large scenes get a bigger size so the bake stays reasonable.)", &mut settings.texel, d.texel, NumSpec::new(Unit::Meters, 0.01).range(0.01, 2.0).decimals(2), &mut k);
+                let mut b = settings.bounces as f64;
+                let a = rows.row(ui, "Bounces", "How many times light bounces off surfaces onto others (a red wall tints the floor near it). 0: direct light and sky only.", Some(PropValue::Num(b)), settings.bounces != d.bounces, |ui| {
+                    let r = props::num_field(ui, &mut b, NumSpec::new(Unit::None, 1.0).range(0.0, 8.0).decimals(0), 90.0);
+                    if r.changed() {
+                        settings.bounces = b.round().clamp(0.0, 8.0) as u8;
+                        k = Some(r.id.value());
+                    }
+                });
+                if a == RowAction::Reset {
+                    settings.bounces = d.bounces;
+                    k = Some(1);
+                }
+                rows.row(ui, "Quality", "Rays per lightmap pixel: Low bakes fast but looks grainy, High is smooth but slow.", None, settings.quality != d.quality, |ui| {
+                    for (q, name) in [(0u8, "Low"), (1, "Medium"), (2, "High")] {
+                        if ui.selectable_label(settings.quality == q, name).clicked() && settings.quality != q {
+                            settings.quality = q;
+                            k = Some(2 + q as u64);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                match progress {
+                    Some(p) => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::ProgressBar::new(p).desired_width(170.0).show_percentage());
+                            if ui.button("Cancel").clicked() {
+                                lightmap_cancel = true;
+                            }
+                        });
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            let r = ui.add_enabled(saved && candidates > 0, egui::Button::new(format!("{} Bake Lightmaps", icons::ENVIRONMENT)));
+                            let r = r.on_hover_text("Work out the light on the meshes that never move and keep it next to the scene (level.lightmap/). Bake again after moving them or changing the lights.");
+                            if r.clicked() {
+                                lightmap_bake = Some(*settings);
+                            }
+                            if ui.checkbox(&mut hidden, "Hide").on_hover_text("Show the meshes lit as without the lightmap (the game still uses it).").changed() {
+                                app.scene.lightmaps.hidden = hidden;
+                                app.scene.revision += 1;
+                            }
+                        });
+                    }
+                }
+                if !saved {
+                    ui.label(RichText::new("Save the scene first: the lightmap is kept next to it.").color(theme::warning()));
+                }
+                ui.label(RichText::new(format!("{candidates} mesh(es) stay still and will be baked (not under a RigidBody3D or CharacterBody3D, not animated, no script). Moving things keep their usual light and still cast sun shadows on baked ones.")).small().color(theme::text_dim()));
+                if shown > 0 {
+                    ui.label(RichText::new(format!("{shown} mesh(es) show baked light.")).small().color(theme::text_dim()));
+                }
+                if stale > 0 {
+                    ui.label(RichText::new(format!("{stale} baked mesh(es) are gone or changed shape: bake again.")).color(theme::warning()));
+                }
+                if !status.is_empty() {
+                    ui.label(RichText::new(status).small());
+                }
+            });
+        }
         NodeKind::NavRegion { nav } => {
             let d = rail_scene::NavSettings::default();
             let baked = app.scene.nav_preview(id).map(|(m, _)| (m.walkable_count(), m.w, m.h, m.cell));
@@ -2458,6 +3029,15 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
         app.scene.set_tile_solid(id, t, on, key);
         app.scene.end_change();
     }
+    if let Some(settings) = lightmap_bake {
+        match app.scene.start_lightmap_bake(settings) {
+            Ok(n) => app.log(format!("Baking the light of {n} meshes…")),
+            Err(e) => app.log(format!("Could not bake: {e}")),
+        }
+    }
+    if lightmap_cancel {
+        app.scene.cancel_lightmap_bake();
+    }
     if tiles_clear {
         let key = app.scene.fresh_key();
         app.scene.clear_tiles(id, key);
@@ -2525,6 +3105,14 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
         app.scene.label_next("Edit Text");
         app.scene.set_text(id, &t, key);
     }
+    if let Some(path) = lut_change {
+        app.scene.label_next("Change Color Table");
+        let key = app.scene.fresh_key();
+        if let Err(e) = app.scene.set_grade_lut(id, path.as_deref(), key) {
+            app.log(format!("Could not use the color table: {e}"));
+        }
+        app.scene.end_change();
+    }
     if let Some(path) = sky_change {
         app.scene.label_next("Change Sky");
         let key = app.scene.fresh_key();
@@ -2549,7 +3137,13 @@ fn kind_section(app: &mut EditorApp, ui: &mut egui::Ui, id: NodeId, kind: NodeKi
     if let Some(path) = ui_tex_change {
         app.scene.label_next("Change Image");
         let key = app.scene.fresh_key();
-        let r = if app.scene.kind_of(id).is_some_and(|k| k.sprite().is_some()) { app.scene.set_sprite_texture(id, path.as_deref(), key) } else { app.scene.set_ui_texture(id, path.as_deref(), key) };
+        let r = if app.scene.kind_of(id).is_some_and(|k| k.sprite().is_some()) {
+            app.scene.set_sprite_texture(id, path.as_deref(), key)
+        } else if matches!(app.scene.kind_of(id), Some(NodeKind::Sprite3D { .. } | NodeKind::Decal { .. })) {
+            app.scene.set_sprite3d_texture(id, path.as_deref(), key)
+        } else {
+            app.scene.set_ui_texture(id, path.as_deref(), key)
+        };
         if let Err(e) = r {
             app.log(format!("Could not use the image: {e}"));
         }
@@ -2632,12 +3226,12 @@ fn look_section(ui: &mut egui::Ui, type_name: &str, rows: &mut Rows, filter: &st
     section(ui, type_name, "environment", "Look", filter, |ui| {
         ui.horizontal(|ui| {
             ui.label("Preset");
-            if ui.selectable_label(*look == d, "Modern").on_hover_text("Filmic colors, light from the sky, soft shadows, SSAO, bloom and FXAA.").clicked() {
-                *look = d;
+            if ui.selectable_label(look.is_preset(&d), "Modern").on_hover_text("Filmic colors, light from the sky, soft shadows, SSAO, bloom and FXAA (the fog stays).").clicked() {
+                *look = look.with_preset(d);
                 *k = Some(11);
             }
-            if ui.selectable_label(*look == rail_render::Look::CLASSIC, "Classic").on_hover_text("Plain colors and hard shadows, as before (fastest).").clicked() {
-                *look = rail_render::Look::CLASSIC;
+            if ui.selectable_label(look.is_preset(&rail_render::Look::CLASSIC), "Classic").on_hover_text("Plain colors and hard shadows, as before (fastest; the fog stays).").clicked() {
+                *look = look.with_preset(rail_render::Look::CLASSIC);
                 *k = Some(12);
             }
         });
@@ -2662,8 +3256,99 @@ fn look_section(ui: &mut egui::Ui, type_name: &str, rows: &mut Rows, filter: &st
             }
         });
         bool_row_action(a, &mut look.fxaa, d.fxaa, k);
+        fog_rows(ui, rows, &mut look.fog, k);
+        wind_rows(ui, rows, &mut look.wind, k);
         ui.label(RichText::new("Soft shadows, SSAO, bloom and FXAA are drawn on the GPU (the game, and the 3D view: Editor Settings). The software renderer shows the filmic colors and sky ambient.").small().color(theme::text_dim()));
     });
+}
+
+/// The WorldEnvironment's color grading (after tone mapping).
+#[allow(clippy::too_many_arguments)]
+fn grade_section(ui: &mut egui::Ui, type_name: &str, rows: &mut Rows, filter: &str, g: &mut rail_render::ColorGrade, k: &mut Option<u64>, pngs: &[String], lut: Option<&str>, lut_change: &mut Option<Option<String>>) {
+    let d = rail_render::ColorGrade::NEUTRAL;
+    section(ui, type_name, "grading", "Color Grading", filter, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Color Table").on_hover_text("A LUT: a PNG strip of 16 slices of 16×16 (256×16; blue from slice to slice, red across, green down). Applied after tone mapping (GPU).");
+            let r = egui::ComboBox::from_id_salt("grade_lut").width(150.0).selected_text(lut.unwrap_or("(none)")).show_ui(ui, |ui| {
+                if ui.selectable_label(lut.is_none(), "(none)").clicked() {
+                    *lut_change = Some(None);
+                }
+                for p in pngs {
+                    if ui.selectable_label(lut == Some(p.as_str()), p.as_str()).clicked() {
+                        *lut_change = Some(Some(p.clone()));
+                    }
+                }
+            });
+            if let Some(path) = r.response.dnd_release_payload::<String>() {
+                if path.to_ascii_lowercase().ends_with(".png") {
+                    *lut_change = Some(Some(path.to_string()));
+                }
+            }
+        });
+        if g.lut.is_some() {
+            look_num(ui, rows, "Table Strength", "How much of the color table is used.", &mut g.lut_strength, d.lut_strength, (0.0, 1.0), k);
+        }
+        look_num(ui, rows, "Saturation", "1 = as is, 0 = grey, more = more colorful.", &mut g.saturation, d.saturation, (0.0, 2.0), k);
+        look_num(ui, rows, "Contrast", "1 = as is; more = darker darks, brighter lights.", &mut g.contrast, d.contrast, (0.5, 2.0), k);
+        for (label, tip, c) in [("Shadows Tint", "A color pushed into the dark parts (white = none).", &mut g.shadows), ("Midtones Tint", "A color pushed into the middle (white = none).", &mut g.midtones), ("Highlights Tint", "A color pushed into the bright parts (white = none).", &mut g.highlights)] {
+            let a = rows.row(ui, label, tip, None, *c != rail_math::Vec3::ONE, |ui| {
+                let mut a = [c.x, c.y, c.z];
+                let r = ui.color_edit_button_rgb(&mut a);
+                if r.changed() {
+                    *c = rail_math::Vec3::new(a[0], a[1], a[2]);
+                    *k = Some(r.id.value());
+                }
+            });
+            if a == RowAction::Reset {
+                *c = rail_math::Vec3::ONE;
+                *k = Some(31);
+            }
+        }
+        look_num(ui, rows, "Tint Strength", "How strong the three tints are.", &mut g.tint_strength, d.tint_strength, (0.0, 1.0), k);
+        look_num(ui, rows, "Vignette", "Darker corners. 0 = none.", &mut g.vignette, d.vignette, (0.0, 1.0), k);
+        look_num(ui, rows, "Film Grain", "A light noise over the picture (GPU). 0 = none.", &mut g.grain, d.grain, (0.0, 0.5), k);
+        ui.label(RichText::new("The software renderer does contrast, tints, saturation and the vignette (not the table or grain).").small().color(theme::text_dim()));
+    });
+}
+
+/// Height fog rows (under the Look section).
+fn fog_rows(ui: &mut egui::Ui, rows: &mut Rows, fog: &mut rail_render::HeightFog, k: &mut Option<u64>) {
+    let d = rail_render::HeightFog::OFF;
+    ui.add_space(4.0);
+    ui.label(RichText::new("Height Fog").strong());
+    look_num(ui, rows, "Fog Density", "How thick the fog is at Fog Height (per meter). 0 = no fog. Around 0.02-0.08 hides things 50-150 m away.", &mut fog.density, d.density, (0.0, 0.3), k);
+    if !fog.is_on() {
+        return;
+    }
+    let a = rows.row(ui, "Fog Color", "The fog's color (the side away from the sun).", None, fog.color != d.color, |ui| {
+        let mut c = [fog.color.x, fog.color.y, fog.color.z];
+        let r = ui.color_edit_button_rgb(&mut c);
+        if r.changed() {
+            fog.color = rail_math::Vec3::new(c[0], c[1], c[2]);
+            *k = Some(r.id.value());
+        }
+    });
+    if a == RowAction::Reset {
+        fog.color = d.color;
+        *k = Some(21);
+    }
+    look_num(ui, rows, "Fog Height", "World height (y) where the fog is as thick as Fog Density; it is thicker below and thinner above.", &mut fog.height, d.height, (-100.0, 200.0), k);
+    look_num(ui, rows, "Height Falloff", "How fast the fog thins out going up (per meter). 0 = the same at every height.", &mut fog.falloff, d.falloff, (0.0, 2.0), k);
+    look_num(ui, rows, "Fog Start", "No fog nearer to the camera than this (meters).", &mut fog.start, d.start, (0.0, 200.0), k);
+    look_num(ui, rows, "Sun Glow", "How much brighter the fog is looking toward the sun.", &mut fog.sun_scatter, d.sun_scatter, (0.0, 2.0), k);
+    look_num(ui, rows, "Volumetric", "Light shafts: the sun's light and shadows in the fog (GPU, drawn at a lower resolution). 0 = off.", &mut fog.volumetric, d.volumetric, (0.0, 2.0), k);
+}
+
+fn wind_rows(ui: &mut egui::Ui, rows: &mut Rows, wind: &mut rail_render::Wind, k: &mut Option<u64>) {
+    let d = rail_render::Wind::CALM;
+    ui.add_space(4.0);
+    ui.label(RichText::new("Wind").strong());
+    look_num(ui, rows, "Wind Strength", "How far grass, leaves and branches lean (materials with Wind above 0). 0 = calm.", &mut wind.strength, d.strength, (0.0, 2.0), k);
+    if wind.strength <= 0.0 {
+        return;
+    }
+    look_num(ui, rows, "Wind Direction", "Where it blows toward, degrees around Y (0 = toward -Z, 90 = toward -X).", &mut wind.direction, d.direction, (-180.0, 180.0), k);
+    look_num(ui, rows, "Wind Speed", "How fast it sways.", &mut wind.speed, d.speed, (0.0, 10.0), k);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -142,6 +142,20 @@ pub fn filesystem(app: &mut EditorApp, ui: &mut egui::Ui) {
                         open = Some(e.clone());
                         ui.close_menu();
                     }
+                    if e.kind == FileKind::Model && ui.button(format!("{}   Import Settings…", icons::SETTINGS)).on_hover_text("Scale (cm → m) and up axis (Z up) of this model.").clicked() {
+                        let abs = app.scene.base.join(&e.rel).to_string_lossy().into_owned();
+                        match rail_assets::model_import::ModelImport::read(&abs) {
+                            Ok(settings) => app.dialog = Some(crate::dialogs::Dialog::ModelImport { rel: e.rel.clone(), settings }),
+                            Err(err) => app.log(format!("ERROR: {err}")),
+                        }
+                        ui.close_menu();
+                    }
+                    if e.kind == FileKind::Sound && ui.button(format!("{}   Import Settings…", icons::SETTINGS)).on_hover_text("Volume, normalize, trim silence, mono and sample rate of this sound.").clicked() {
+                        let p = app.scene.base.join(rail_scene::library::sound_import_path(&e.rel));
+                        let settings = rail_scene::library::read_sound_import(&p).unwrap_or_default();
+                        app.dialog = Some(crate::dialogs::Dialog::SoundImport { rel: e.rel.clone(), settings });
+                        ui.close_menu();
+                    }
                     let gltf = e.rel.to_ascii_lowercase().ends_with(".glb") || e.rel.to_ascii_lowercase().ends_with(".gltf");
                     if gltf && ui.button(format!("{}   Re-import Materials", icons::RESET)).on_hover_text("Make this model's textures and .rmat materials again from the file (in the folder next to it). Changes you made to them are lost.").clicked() {
                         reimport = Some(e.rel.clone());

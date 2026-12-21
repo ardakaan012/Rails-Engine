@@ -5,10 +5,12 @@
 use crate::draw2d::TextureHandle;
 use rail_math::{Vec2, Vec3};
 
-/// A surface description. Backends use what they can: the software
-/// rasterizer does albedo (color × texture), emission, opacity (screen-door)
-/// and a simple highlight from roughness / metallic; the normal map is kept
-/// for GPU backends.
+/// A surface description (metallic-roughness PBR, as glTF). Backends use
+/// what they can: the GPU does all of it (Cook-Torrance light, normal map,
+/// metallic-roughness, occlusion and emission textures); the software
+/// rasterizer does albedo (color × texture), emission, opacity
+/// (screen-door), a highlight from roughness / metallic and a cheap per-pixel
+/// normal map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// Base color (multiplies the texture and the node's color).
@@ -25,6 +27,25 @@ pub struct Material {
     pub normal_texture: Option<TextureHandle>,
     /// Texture repeats across the surface (2 = twice).
     pub uv_scale: Vec2,
+    /// glTF's metallic-roughness texture: green × `roughness`, blue ×
+    /// `metallic` (red unused).
+    pub metal_rough_texture: Option<TextureHandle>,
+    /// Ambient occlusion texture (red): creases get less ambient light and
+    /// fewer reflections.
+    pub occlusion_texture: Option<TextureHandle>,
+    /// Emission texture (× `emission`; with a texture and black emission the
+    /// texture's own color glows).
+    pub emission_texture: Option<TextureHandle>,
+    /// How strong the normal map bends the light (1 = as painted).
+    pub normal_scale: f32,
+    /// How much of the occlusion texture is used (0 = none, 1 = all).
+    pub occlusion_strength: f32,
+    /// Both sides are drawn (leaves, grass, fences); with a color texture
+    /// its see-through texels also leave holes in the GPU's shadows.
+    pub double_sided: bool,
+    /// How much it sways in the wind (the WorldEnvironment's Wind), per
+    /// meter above its origin: 0 = still; grass about 0.3, trees 0.05.
+    pub wind: f32,
 }
 
 impl Default for Material {
@@ -38,6 +59,13 @@ impl Default for Material {
             metallic: 0.0,
             normal_texture: None,
             uv_scale: Vec2::new(1.0, 1.0),
+            metal_rough_texture: None,
+            occlusion_texture: None,
+            emission_texture: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            double_sided: false,
+            wind: 0.0,
         }
     }
 }
@@ -52,8 +80,17 @@ impl Material {
             roughness: self.roughness.clamp(0.0, 1.0),
             metallic: self.metallic.clamp(0.0, 1.0),
             uv_scale: self.uv_scale,
+            uv_offset: Vec2::new(0.0, 0.0),
             cast_shadow: true,
             normal_texture: self.normal_texture,
+            ambient: None,
+            metal_rough_texture: self.metal_rough_texture,
+            occlusion_texture: self.occlusion_texture,
+            emission_texture: self.emission_texture,
+            normal_scale: if self.normal_scale.is_finite() { self.normal_scale.clamp(0.0, 4.0) } else { 1.0 },
+            occlusion_strength: if self.occlusion_strength.is_finite() { self.occlusion_strength.clamp(0.0, 1.0) } else { 1.0 },
+            double_sided: self.double_sided,
+            wind: if self.wind.is_finite() { self.wind.clamp(0.0, 4.0) } else { 0.0 },
         }
     }
 }
@@ -67,18 +104,38 @@ pub struct Surface {
     pub roughness: f32,
     pub metallic: f32,
     pub uv_scale: Vec2,
+    /// Added to the texture coordinates after the scale (one frame of a
+    /// sprite sheet, one letter of a font).
+    pub uv_offset: Vec2,
     /// It casts sun shadows (effects such as particles do not).
     pub cast_shadow: bool,
     /// Normal map (GPU; tangent space, glTF's green-up convention).
     pub normal_texture: Option<TextureHandle>,
+    /// Ambient light for this draw (from above, the sides, below) instead
+    /// of the frame's: light probes for a moving mesh (LightmapGI).
+    pub ambient: Option<[Vec3; 3]>,
+    /// See `Material`.
+    pub metal_rough_texture: Option<TextureHandle>,
+    pub occlusion_texture: Option<TextureHandle>,
+    pub emission_texture: Option<TextureHandle>,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub double_sided: bool,
+    pub wind: f32,
 }
 
 impl Surface {
     /// A plain surface: what meshes without a material get.
-    pub const PLAIN: Surface = Surface { texture: None, emission: Vec3::ZERO, opacity: 1.0, roughness: 1.0, metallic: 0.0, uv_scale: Vec2::new(1.0, 1.0), cast_shadow: true, normal_texture: None };
+    pub const PLAIN: Surface = Surface { texture: None, emission: Vec3::ZERO, opacity: 1.0, roughness: 1.0, metallic: 0.0, uv_scale: Vec2::new(1.0, 1.0), uv_offset: Vec2::new(0.0, 0.0), cast_shadow: true, normal_texture: None, ambient: None, metal_rough_texture: None, occlusion_texture: None, emission_texture: None, normal_scale: 1.0, occlusion_strength: 1.0, double_sided: false, wind: 0.0 };
 
     pub fn is_plain(&self) -> bool {
         *self == Surface::PLAIN
+    }
+
+    /// It has any of the textures only the GPU reads (metallic-roughness,
+    /// occlusion, emission).
+    pub fn has_pbr_textures(&self) -> bool {
+        self.metal_rough_texture.is_some() || self.occlusion_texture.is_some() || self.emission_texture.is_some()
     }
 }
 

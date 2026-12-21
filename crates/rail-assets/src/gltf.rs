@@ -61,10 +61,17 @@ pub struct ModelMaterial {
     pub base_color: [f32; 4],
     pub base_texture: Option<usize>,
     pub normal_texture: Option<usize>,
+    /// `normalTexture.scale`.
+    pub normal_scale: f32,
     pub emissive: Vec3,
     pub emissive_texture: Option<usize>,
     pub metallic: f32,
     pub roughness: f32,
+    /// `metallicRoughnessTexture` (green: roughness, blue: metallic).
+    pub metal_rough_texture: Option<usize>,
+    /// `occlusionTexture` (red) and its `strength`.
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
     pub alpha: AlphaMode,
     pub double_sided: bool,
 }
@@ -76,10 +83,14 @@ impl Default for ModelMaterial {
             base_color: [1.0; 4],
             base_texture: None,
             normal_texture: None,
+            normal_scale: 1.0,
             emissive: Vec3::ZERO,
             emissive_texture: None,
             metallic: 1.0,
             roughness: 1.0,
+            metal_rough_texture: None,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
             alpha: AlphaMode::Opaque,
             double_sided: false,
         }
@@ -209,6 +220,10 @@ pub fn import_model(data: &[u8], external: &mut dyn FnMut(&str) -> Option<Vec<u8
     if mesh.indices.is_empty() {
         return Err("gltf: no triangles found".into());
     }
+    // Some parts had TANGENT and some not: make them all.
+    if !mesh.tangents.is_empty() && (mesh.tangents.len() != mesh.vertices.len() || mesh.tangents.iter().any(|t| t.x == 0.0 && t.y == 0.0 && t.z == 0.0)) {
+        mesh.compute_tangents();
+    }
     if !mesh.skin.is_empty() {
         mesh.skin.resize(mesh.vertices.len(), SkinWeights::default());
     }
@@ -248,6 +263,10 @@ fn read_materials(doc: &Doc) -> Vec<ModelMaterial> {
                 base_color: pbr.and_then(|p| p.get("baseColorFactor")).and_then(|v| v.floats::<4>()).unwrap_or([1.0; 4]),
                 base_texture: valid(texture_image(doc, pbr.and_then(|p| p.get("baseColorTexture")))),
                 normal_texture: valid(texture_image(doc, m.get("normalTexture"))),
+                normal_scale: num(m.get("normalTexture").and_then(|t| t.get("scale")), 1.0),
+                metal_rough_texture: valid(texture_image(doc, pbr.and_then(|p| p.get("metallicRoughnessTexture")))),
+                occlusion_texture: valid(texture_image(doc, m.get("occlusionTexture"))),
+                occlusion_strength: num(m.get("occlusionTexture").and_then(|t| t.get("strength")), 1.0),
                 emissive: m.get("emissiveFactor").and_then(|v| v.floats::<3>()).map_or(Vec3::ZERO, |e| Vec3::new(e[0], e[1], e[2])),
                 emissive_texture: valid(texture_image(doc, m.get("emissiveTexture"))),
                 metallic: num(pbr.and_then(|p| p.get("metallicFactor")), 1.0),
@@ -454,7 +473,7 @@ fn read_skeleton(doc: &mut Doc, tree: &NodeTree) -> Result<Option<SkeletonAndMap
         .iter()
         .map(|sk| sk.get("joints").map(|j| j.items().iter().map(|v| v.as_usize().and_then(|j| node_bone.get(j).copied().flatten()).unwrap_or(0)).collect()).unwrap_or_default())
         .collect();
-    let skel = Skeleton { bones };
+    let skel = Skeleton { bones, map: Vec::new() };
     skel.validate().map_err(|e| format!("gltf: {e}"))?;
     Ok(Some((skel, node_bone)))
 }
@@ -615,6 +634,14 @@ fn primitive(doc: &Doc, prim: &Value, m: &Mat4, skin: Option<&[usize]>, out: &mu
         Some(i) => Some(accessor(doc, i)?),
         None => None,
     };
+    let tangents = match attrs.get("TANGENT").and_then(|v| v.as_usize()) {
+        Some(i) => Some(accessor(doc, i)?).filter(|(v, c)| *c == 4 && v.len() >= n * 4).map(|(v, _)| v),
+        None => None,
+    };
+    if tangents.is_some() {
+        // Parts before this had none: zeros (made later, `import_model`).
+        out.tangents.resize(out.vertices.len(), rail_math::Vec4::ZERO);
+    }
     let mut base = Vec3::ONE;
     if let Some(mat) = prim.get("material").and_then(|v| v.as_usize()).and_then(|i| doc.json.get("materials").and_then(|v| v.items().get(i).cloned())) {
         if let Some(f) = mat.get("pbrMetallicRoughness").and_then(|p| p.get("baseColorFactor")).and_then(|v| v.floats::<4>()) {
@@ -680,6 +707,14 @@ fn primitive(doc: &Doc, prim: &Value, m: &Mat4, skin: Option<&[usize]>, out: &mu
             };
             let uv = uvs.as_ref().and_then(|t| Some(rail_math::Vec2::new(*t.get(i * 2)?, *t.get(i * 2 + 1)?))).unwrap_or_default();
             out.vertices.push(Vertex { pos: p[k], normal, color, uv });
+            match &tangents {
+                Some(tv) => {
+                    let d = m.transform_vector(Vec3::new(tv[i * 4], tv[i * 4 + 1], tv[i * 4 + 2])).normalize_or_zero();
+                    out.tangents.push(rail_math::Vec4::new(d.x, d.y, d.z, if tv[i * 4 + 3] < 0.0 { -1.0 } else { 1.0 }));
+                }
+                None if !out.tangents.is_empty() => out.tangents.push(rail_math::Vec4::ZERO),
+                None => {}
+            }
             if let Some(w) = &weights {
                 out.skin.push(w[i]);
             } else if !out.skin.is_empty() {
@@ -701,13 +736,16 @@ pub fn load(path: &str) -> Result<Mesh, String> {
 pub fn load_model(path: &str) -> Result<Model, String> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-    import_model(&data, &mut |uri| {
+    let mut model = import_model(&data, &mut |uri| {
         if uri.contains("..") || uri.contains(':') {
             return None; // stay inside the asset folder
         }
         std::fs::read(dir.join(uri)).ok()
     })
-    .map_err(|e| format!("{path}: {e}"))
+    .map_err(|e| format!("{path}: {e}"))?;
+    // Size and up axis from `<model>.import`, if there is one.
+    crate::model_import::ModelImport::read(path)?.apply_model(&mut model);
+    Ok(model)
 }
 
 #[cfg(test)]
@@ -898,6 +936,37 @@ mod tests {
         assert!(import_model(bad.as_bytes(), &mut |_| None).is_err());
     }
 
+    #[test]
+    fn tangents_are_read_or_made() {
+        let mut p = Packer { bytes: Vec::new(), views: Vec::new(), accs: Vec::new() };
+        let pos = p.floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3, "VEC3");
+        let uv = p.floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 3, "VEC2");
+        let tan = p.floats(&[0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0], 3, "VEC4");
+        let uri = format!("data:application/octet-stream;base64,{}", b64(&p.bytes));
+        let doc = |with: bool| {
+            let t = if with { format!(r#","TANGENT":{tan}"#) } else { String::new() };
+            format!(
+                r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],
+                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":{pos},"TEXCOORD_0":{uv}{t}}}}},{{"attributes":{{"POSITION":{pos},"TEXCOORD_0":{uv}}}}}]}}],
+                "buffers":[{{"uri":"{uri}","byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+                p.bytes.len(),
+                p.views.join(","),
+                p.accs.join(",")
+            )
+        };
+        // The file's tangents for the first part; the second part had none,
+        // so all are made from the texture coordinates (+u = +x here).
+        let m = import_model(doc(true).as_bytes(), &mut |_| None).unwrap();
+        assert_eq!(m.mesh.tangents.len(), m.mesh.vertices.len());
+        assert!(m.mesh.tangents.iter().all(|t| (t.x - 1.0).abs() < 1e-4), "{:?}", m.mesh.tangents);
+        // Without any: none (made when needed).
+        let m = import_model(doc(false).as_bytes(), &mut |_| None).unwrap();
+        assert!(m.mesh.tangents.is_empty());
+        let mut mesh = m.mesh.clone();
+        mesh.ensure_tangents();
+        assert!(mesh.tangents.iter().all(|t| (t.x - 1.0).abs() < 1e-4 && t.w.abs() == 1.0));
+    }
+
     /// Two triangles with different materials (one textured, one see-through),
     /// a third with the first material again, and three images: in the
     /// buffer, as a data URI, and in a file next to the model.
@@ -924,8 +993,8 @@ mod tests {
                 {{"attributes":{{"POSITION":{pos}}},"material":1}},
                 {{"attributes":{{"POSITION":{pos}}},"material":0}}]}}],
             "materials":[
-                {{"name":"Skin","pbrMetallicRoughness":{{"baseColorFactor":[1,0.5,0.25,1],"baseColorTexture":{{"index":0}},"metallicFactor":0,"roughnessFactor":0.75}},
-                  "normalTexture":{{"index":1}},"emissiveFactor":[0.5,0,0],"emissiveTexture":{{"index":2}},"doubleSided":true}},
+                {{"name":"Skin","pbrMetallicRoughness":{{"baseColorFactor":[1,0.5,0.25,1],"baseColorTexture":{{"index":0}},"metallicFactor":0,"roughnessFactor":0.75,"metallicRoughnessTexture":{{"index":2}}}},
+                  "normalTexture":{{"index":1,"scale":0.5}},"occlusionTexture":{{"index":0,"strength":0.25}},"emissiveFactor":[0.5,0,0],"emissiveTexture":{{"index":2}},"doubleSided":true}},
                 {{"pbrMetallicRoughness":{{"baseColorFactor":[0,0,1,0.5]}},"alphaMode":"BLEND"}}],
             "textures":[{{"source":0}},{{"source":1}},{{"source":2}}],
             "images":[{{"bufferView":{png_view},"mimeType":"image/png","name":"skin"}},
@@ -953,6 +1022,7 @@ mod tests {
         assert_eq!(skin.base_color, [1.0, 0.5, 0.25, 1.0]);
         assert_eq!((skin.base_texture, skin.normal_texture, skin.emissive_texture), (Some(0), Some(1), Some(2)));
         assert_eq!((skin.metallic, skin.roughness, skin.emissive, skin.double_sided), (0.0, 0.75, Vec3::new(0.5, 0.0, 0.0), true));
+        assert_eq!((skin.metal_rough_texture, skin.occlusion_texture, skin.occlusion_strength, skin.normal_scale), (Some(2), Some(0), 0.25, 0.5));
         let glass = &model.materials[1];
         assert_eq!((glass.name.as_str(), glass.alpha, glass.base_texture, glass.metallic), ("material_1", AlphaMode::Blend, None, 1.0));
         // Base color is in the vertex colors (a model looks right without materials).

@@ -3,6 +3,7 @@
 //! handles at the end of the frame (spawn, free, change scene, sound).
 
 use super::value::Val;
+use super::compile::{NODE_METHODS, NODE_PROPS};
 use super::vm::Api;
 use crate::ScriptCtx;
 use rail_math::{Quat, Vec2, Vec3};
@@ -16,6 +17,15 @@ pub enum Request {
     /// A script changed a TileMap2D's cells: its collisions are made again.
     TilesChanged(NodeId),
     Spawn { path: String, parent: NodeId },
+    /// Game.quit(): close the game (in the editor: stop playing).
+    Quit,
+    /// Display.set_fullscreen / set_window_size / set_vsync.
+    Fullscreen(bool),
+    WindowSize(u32, u32),
+    VSync(bool),
+    /// `spawn_scene()` already made these nodes (and attached their
+    /// scripts); the engine adds their bodies, animations, particles, ...
+    Spawned(Vec<NodeId>),
     ChangeScene(String),
     Sound(String),
     /// play_animation(name) / play(name): the node's Animator (or
@@ -34,6 +44,24 @@ pub enum Request {
     AnimationSeek(NodeId, f32),
     /// set_speed(x): the Animator plays x times as fast (0: frozen).
     AnimationSpeed(NodeId, f32),
+    /// A Ragdoll3D: start (true) / stop (false) the simulation.
+    Ragdoll(NodeId, bool),
+    /// set_bone_rotation(bone, euler) on a skinned MeshInstance3D: an extra
+    /// turn of the bone on top of the animation (identity: none).
+    BoneRotation(NodeId, String, rail_math::Quat),
+    /// set_bone_scale(bone, scale) on a skinned MeshInstance3D (1: none).
+    BoneScale(NodeId, String, Vec3),
+    /// The same with the bone's index (Rust plugins: no name to look up,
+    /// nothing allocated; indices from `Bus::bones`).
+    BoneScaleIndex(NodeId, u16, Vec3),
+    /// Split off the part of a skinned MeshInstance3D that `bone` and the
+    /// bones below it move: a new RigidBody (layer/mask bits, kg) with a box
+    /// shape and that part as it is posed now, pushed by `impulse` (kg·m/s);
+    /// the bone is hidden (scaled to 0) on the model. The mesh node gets a
+    /// `part_detached(body, bone)` signal and `Bus::detached` lists it.
+    DetachBonePart { mesh: NodeId, bone: u16, impulse: Vec3, mass: f32, layer: u32, mask: u32 },
+    /// A Ragdoll3D: push all its bones (an impulse, kg·m/s, shared out).
+    RagdollImpulse(NodeId, rail_math::Vec3),
     /// set_param(name, value) on an AnimationTree (or its parent).
     TreeParam(NodeId, String, f32),
     /// travel(state) on an AnimationTree (or its parent).
@@ -46,6 +74,9 @@ pub enum Request {
     Velocity(NodeId, Vec3),
     /// play(from) on an AudioSource: start (again) `from` seconds in.
     AudioPlay(NodeId, f32),
+    /// play_at(position) on an AudioSource: a one-shot copy of its sound
+    /// at a world point (it stays there; others keep playing).
+    AudioPlayAt(NodeId, Vec3),
     /// stop() on an AudioSource.
     AudioStop(NodeId),
     /// Audio.set_bus_volume_db(bus, db) / Audio.set_bus_mute(bus, on).
@@ -131,16 +162,171 @@ pub struct Bus {
     pub view2d: rail_scene::View2D,
     /// TileMap2D cells, by handle (set by the engine; scripts change them).
     pub tile_cells: Vec<std::sync::Arc<rail_scene::TileCells>>,
+    /// Game.set_paused(): the world stands still (physics, animations,
+    /// particles, scripts' update); scripts get `paused_update`, input and
+    /// UI signals.
+    pub game_paused: bool,
+    /// Bone poses of skinned models Rust plugins watch (set by the engine).
+    pub bones: BonePoses,
+    /// Parts split off skinned models by `Request::DetachBonePart` in the
+    /// last frame: (model, bone, the new body). Set by the engine.
+    pub detached: Vec<(NodeId, u16, NodeId)>,
+    /// Game.set_time_scale(): how fast game time runs (1 = normal).
+    pub time_scale: f32,
+    /// Translations (`tr()`, Game.set_locale) and whether the language
+    /// changed this frame (the runtime then shows texts again).
+    pub i18n: crate::i18n::Translations,
+    pub locale_changed: bool,
+    /// Frames per second (kept up to date by the engine).
+    pub fps: f32,
+    /// The window as scripts last set or the engine reported it.
+    pub fullscreen: bool,
+    pub window_size: (u32, u32),
+    pub vsync: bool,
+    /// Running Timer nodes: (node, seconds left, running).
+    pub timers: Vec<(NodeId, f32, bool)>,
+    /// tween_property() animations in progress.
+    pub tweens: Vec<Tween>,
+    /// Ragdoll3D nodes whose simulation runs (is_simulating()).
+    pub ragdolls: Vec<NodeId>,
     rng: u64,
+}
+
+/// A property sliding from one value to another (`tween_property`).
+#[derive(Clone, Debug)]
+pub struct Tween {
+    pub node: NodeId,
+    pub prop: Rc<str>,
+    pub from: Val,
+    pub to: Val,
+    pub time: f32,
+    pub duration: f32,
+    /// 0 linear, 1 ease in, 2 ease out, 3 ease in and out.
+    pub ease: u8,
+}
+
+impl Tween {
+    /// The value at its current time.
+    pub fn value(&self) -> Val {
+        let t = if self.duration > 0.0 { (self.time / self.duration).clamp(0.0, 1.0) } else { 1.0 };
+        let k = match self.ease {
+            1 => t * t,
+            2 => 1.0 - (1.0 - t) * (1.0 - t),
+            3 => t * t * (3.0 - 2.0 * t),
+            _ => t,
+        };
+        match (&self.from, &self.to) {
+            (Val::Float(a), Val::Float(b)) => Val::Float(a + (b - a) * k as f64),
+            (Val::Int(a), Val::Int(b)) => Val::Float(*a as f64 + (*b - *a) as f64 * k as f64),
+            (Val::Float(a), Val::Int(b)) => Val::Float(a + (*b as f64 - a) * k as f64),
+            (Val::Int(a), Val::Float(b)) => Val::Float(*a as f64 + (b - *a as f64) * k as f64),
+            (Val::Vec2(a), Val::Vec2(b)) => Val::Vec2(*a + (*b - *a) * k),
+            (Val::Vec3(a), Val::Vec3(b)) => Val::Vec3(*a + (*b - *a) * k),
+            (Val::Color(a), Val::Color(b)) => Val::Color([0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * k)),
+            _ => if k >= 1.0 { self.to.clone() } else { self.from.clone() },
+        }
+    }
+}
+
+/// Count down the scene's Timer nodes by `dt`; the ones that run out say
+/// timeout() (into `bus.incoming`, for the scripts' next update).
+pub fn step_timers(tree: &SceneTree, bus: &mut Bus, dt: f32) {
+    // New Timer nodes (autostart ones start), gone ones are forgotten.
+    bus.timers.retain(|t| tree.contains(t.0));
+    for (id, n) in tree.iter() {
+        if let NodeKind::Timer { wait_time, autostart, .. } = n.kind {
+            if !bus.timers.iter().any(|t| t.0 == id) {
+                bus.timers.push((id, wait_time, autostart));
+            }
+        }
+    }
+    for t in bus.timers.iter_mut() {
+        if !t.2 {
+            continue;
+        }
+        let Some(NodeKind::Timer { wait_time, one_shot, .. }) = tree.get(t.0).map(|n| n.kind) else { continue };
+        t.1 -= dt;
+        if t.1 <= 0.0 {
+            bus.incoming.push((t.0, "timeout".into(), Vec::new()));
+            if one_shot {
+                t.2 = false;
+                t.1 = 0.0;
+            } else {
+                t.1 = (t.1 + wait_time.max(0.001)).max(0.0);
+            }
+        }
+    }
+}
+
+/// Bone poses for Rust plugins: a plugin asks once for the skinned
+/// MeshInstance3D nodes it needs (`watch`); after every frame's animation,
+/// IK and ragdoll step the engine writes each bone's world matrix into
+/// buffers kept from frame to frame (nothing allocated once the first pose
+/// is in). Unwatched models cost nothing.
+#[derive(Debug, Default)]
+pub struct BonePoses {
+    watched: Vec<WatchedBones>,
+}
+
+/// One watched model: its bones' names (once) and world matrices (each
+/// frame), by bone index.
+#[derive(Debug)]
+pub struct WatchedBones {
+    pub node: NodeId,
+    pub names: Vec<Rc<str>>,
+    pub world: Vec<rail_math::Mat4>,
+}
+
+impl BonePoses {
+    /// Keep `node`'s bones up to date from the next frame on.
+    pub fn watch(&mut self, node: NodeId) {
+        if !self.watched.iter().any(|w| w.node == node) {
+            self.watched.push(WatchedBones { node, names: Vec::new(), world: Vec::new() });
+        }
+    }
+
+    pub fn unwatch(&mut self, node: NodeId) {
+        self.watched.retain(|w| w.node != node);
+    }
+
+    /// Bone world matrices by index; None before the first pose (or if
+    /// `node` is not watched or shows no skinned model).
+    pub fn pose(&self, node: NodeId) -> Option<&[rail_math::Mat4]> {
+        self.watched.iter().find(|w| w.node == node).map(|w| w.world.as_slice()).filter(|w| !w.is_empty())
+    }
+
+    /// The index of the bone called `name` (exact name), once the first
+    /// pose is in.
+    pub fn index(&self, node: NodeId, name: &str) -> Option<u16> {
+        let w = self.watched.iter().find(|w| w.node == node)?;
+        w.names.iter().position(|n| &**n == name).map(|i| i as u16)
+    }
+
+    /// The names of `node`'s bones, by index (empty before the first pose).
+    pub fn names(&self, node: NodeId) -> &[Rc<str>] {
+        self.watched.iter().find(|w| w.node == node).map_or(&[], |w| w.names.as_slice())
+    }
+
+    /// For the engine: every watched model, to fill in.
+    pub fn watched_mut(&mut self) -> &mut Vec<WatchedBones> {
+        &mut self.watched
+    }
 }
 
 impl Default for Bus {
     fn default() -> Self {
-        Bus { signals: Vec::new(), connections: Vec::new(), requests: Vec::new(), groups: Vec::new(), incoming: Vec::new(), on_floor: Vec::new(), on_wall: Vec::new(), on_ceiling: Vec::new(), root_motions: Vec::new(), meshes: Vec::new(), dt: 0.0, calls: Vec::new(), playing: Vec::new(), screen: rail_math::Vec2::new(1280.0, 720.0), mouse_captured: false, tree_states: Vec::new(), ui_focus: None, audio_playing: Vec::new(), audio_buses: Vec::new(), storage: crate::storage::Storage::default(), nav: rail_scene::SceneNav::default(), sprite_frames: Vec::new(), view2d: rail_scene::View2D::FIXED, tile_cells: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15 }
+        Bus { signals: Vec::new(), connections: Vec::new(), requests: Vec::new(), groups: Vec::new(), incoming: Vec::new(), on_floor: Vec::new(), on_wall: Vec::new(), on_ceiling: Vec::new(), root_motions: Vec::new(), meshes: Vec::new(), dt: 0.0, calls: Vec::new(), playing: Vec::new(), screen: rail_math::Vec2::new(1280.0, 720.0), mouse_captured: false, tree_states: Vec::new(), ui_focus: None, audio_playing: Vec::new(), audio_buses: Vec::new(), storage: crate::storage::Storage::default(), nav: rail_scene::SceneNav::default(), sprite_frames: Vec::new(), view2d: rail_scene::View2D::FIXED, tile_cells: Vec::new(), game_paused: false, time_scale: 1.0, i18n: Default::default(), locale_changed: false, fps: 0.0, fullscreen: false, window_size: (1280, 720), vsync: true, timers: Vec::new(), tweens: Vec::new(), ragdolls: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15, bones: BonePoses::default(), detached: Vec::new() }
     }
 }
 
 impl Bus {
+    /// The bones of the skinned MeshInstance3D `node`, in the world, as the
+    /// last frame left them (animation, IK, ragdoll), when a plugin watches
+    /// it (`bones.watch(node)`). See [`BonePoses`].
+    pub fn bone_pose(&self, node: NodeId) -> Option<&[rail_math::Mat4]> {
+        self.bones.pose(node)
+    }
+
     pub fn next_random(&mut self) -> f64 {
         let mut x = self.rng;
         x ^= x << 13;
@@ -182,6 +368,27 @@ fn kind_label(k: &NodeKind) -> &'static str {
     match k {
         NodeKind::Control { widget, .. } => widget.type_name(),
         _ => "not a UI control",
+    }
+}
+
+/// A short type name of a node for messages.
+fn type_label(k: &NodeKind) -> &'static str {
+    match k {
+        NodeKind::Control { widget, .. } => widget.type_name(),
+        NodeKind::Node => "Node",
+        NodeKind::Node2D => "Node2D",
+        NodeKind::MeshInstance { .. } => "MeshInstance3D",
+        NodeKind::Camera { .. } => "Camera3D",
+        NodeKind::Light { .. } | NodeKind::SpotLight { .. } => "Light",
+        NodeKind::StaticBody { .. } => "StaticBody",
+        NodeKind::RigidBody { .. } => "RigidBody",
+        NodeKind::KinematicBody { .. } => "KinematicBody",
+        NodeKind::Area { .. } | NodeKind::Area2D { .. } => "Area",
+        NodeKind::Sprite2D { .. } => "Sprite2D",
+        NodeKind::AnimatedSprite2D { .. } => "AnimatedSprite2D",
+        NodeKind::AudioSource { .. } => "AudioSource",
+        NodeKind::Animator { .. } => "Animator",
+        _ => "Node3D",
     }
 }
 
@@ -265,6 +472,16 @@ fn set_particle_prop(p: &mut rail_scene::EmitterParams, name: &str, v: &Val) -> 
 
 /// Make the Camera2D `n` the one that shows the game (the others stop
 /// being current).
+/// Make the Camera3D `n` the one the game sees through (the others stop).
+fn make_camera_3d_current(tree: &mut SceneTree, n: NodeId) {
+    let ids: Vec<NodeId> = tree.iter().filter(|(_, x)| matches!(x.kind, NodeKind::Camera { .. })).map(|(id, _)| id).collect();
+    for id in ids {
+        if let Some(NodeKind::Camera { current, .. }) = tree.get_mut(id).map(|x| &mut x.kind) {
+            *current = id == n;
+        }
+    }
+}
+
 fn make_camera_2d_current(tree: &mut SceneTree, n: NodeId) {
     let ids: Vec<NodeId> = tree.iter().filter(|(_, x)| matches!(x.kind, NodeKind::Camera2D { .. })).map(|(id, _)| id).collect();
     for id in ids {
@@ -319,6 +536,17 @@ fn control_prop(rect: &UiRect, w: &Widget, name: &str) -> Option<Val> {
         ("color", Widget::Panel { color, .. } | Widget::Label { color, .. } | Widget::Button { color, .. }) => color_val(color),
         ("color", Widget::ProgressBar { fill, .. }) => color_val(fill),
         ("color", Widget::TextureRect { tint, .. }) => color_val(tint),
+        ("value", Widget::Slider { value, .. }) => Val::Float(value as f64),
+        ("min_value", Widget::Slider { min, .. }) => Val::Float(min as f64),
+        ("max_value", Widget::Slider { max, .. }) => Val::Float(max as f64),
+        ("step", Widget::Slider { step, .. }) => Val::Float(step as f64),
+        ("button_pressed" | "checked", Widget::CheckBox { checked, .. }) => Val::Bool(checked),
+        ("disabled", Widget::CheckBox { disabled, .. }) => Val::Bool(disabled),
+        ("editable", Widget::LineEdit { editable, .. }) => Val::Bool(editable),
+        ("secret", Widget::LineEdit { secret, .. }) => Val::Bool(secret),
+        ("max_length", Widget::LineEdit { max_length, .. }) => Val::Int(max_length as i64),
+        ("selected", Widget::OptionButton { selected, .. }) => Val::Int(selected as i64),
+        ("scroll_vertical", Widget::ScrollContainer { scroll, .. }) => Val::Float(scroll as f64),
         _ => return None,
     })
 }
@@ -351,10 +579,114 @@ fn set_control_prop(mut rect: UiRect, mut w: Widget, name: &str, v: &Val) -> Res
         ("color", Widget::Panel { color, .. } | Widget::Label { color, .. } | Widget::Button { color, .. }) => *color = col(v)?,
         ("color", Widget::ProgressBar { fill, .. }) => *fill = col(v)?,
         ("color", Widget::TextureRect { tint, .. }) => *tint = col(v)?,
+        ("value", Widget::Slider { value, min, max, .. }) => *value = num(v)?.clamp(min.min(*max), max.max(*min)),
+        ("min_value", Widget::Slider { min, .. }) => *min = num(v)?,
+        ("max_value", Widget::Slider { max, .. }) => *max = num(v)?,
+        ("step", Widget::Slider { step, .. }) => *step = num(v)?.max(0.0),
+        ("button_pressed" | "checked", Widget::CheckBox { checked, .. }) => *checked = v.truthy(),
+        ("disabled", Widget::CheckBox { disabled, .. }) => *disabled = v.truthy(),
+        ("editable", Widget::LineEdit { editable, .. }) => *editable = v.truthy(),
+        ("secret", Widget::LineEdit { secret, .. }) => *secret = v.truthy(),
+        ("max_length", Widget::LineEdit { max_length, .. }) => *max_length = num(v)?.max(0.0) as u32,
+        ("selected", Widget::OptionButton { selected, .. }) => *selected = num(v)? as i32,
+        ("scroll_vertical", Widget::ScrollContainer { scroll, .. }) => *scroll = num(v)?.max(0.0),
         _ => return Ok(None),
     }
     Ok(Some(NodeKind::Control { rect, widget: w }))
 }
+
+/// Every built-in node property name (of any node kind). These go to the
+/// node first; other names go to the node's script variables first.
+pub const BUILTIN_PROPS: &[&str] = &[
+    "amount",
+    "animation",
+    "autoplay",
+    "bus",
+    "color",
+    "color_end",
+    "current",
+    "fov",
+    "near",
+    "far",
+    "damping",
+    "direction",
+    "disabled",
+    "collision_layer",
+    "collision_mask",
+    "emitting",
+    "explosiveness",
+    "flip_h",
+    "flip_v",
+    "frame",
+    "global_position",
+    "gravity",
+    "hframes",
+    "influence",
+    "light_energy",
+    "wait_time",
+    "progress",
+    "progress_ratio",
+    "loop",
+    "looping",
+    "rotate",
+    "closed",
+    "one_shot",
+    "time_left",
+    "global_rotation",
+    "min_value",
+    "step",
+    "button_pressed",
+    "checked",
+    "editable",
+    "secret",
+    "max_length",
+    "selected",
+    "scroll_vertical",
+    "omni_range",
+    "spot_range",
+    "spot_angle",
+    "initial_velocity_max",
+    "initial_velocity_min",
+    "lifetime",
+    "limit_bottom",
+    "limit_left",
+    "limit_right",
+    "limit_top",
+    "local_coords",
+    "max_value",
+    "name",
+    "offset",
+    "one_shot",
+    "opacity",
+    "opacity_end",
+    "path_desired_distance",
+    "pitch_scale",
+    "playing",
+    "position",
+    "position_smoothing_speed",
+    "randomness",
+    "rotation",
+    "rotation_degrees",
+    "scale",
+    "size",
+    "size_end",
+    "soft",
+    "speed_max",
+    "speed_min",
+    "speed_scale",
+    "spread",
+    "target_desired_distance",
+    "target_position",
+    "text",
+    "value",
+    "vframes",
+    "visible",
+    "volume_db",
+    "zoom",
+];
+
+/// Start of the error for a node method that does not exist.
+const NO_FUNCTION: &str = "a node has no function ";
 
 /// The scene as scripts see it.
 pub struct SceneApi<'c, 'a> {
@@ -399,7 +731,7 @@ fn node_box(tree: &SceneTree, n: NodeId) -> Option<(Vec3, Vec3)> {
 /// like `move_and_slide`, without changing its floor / wall state.
 pub fn slide_by(tree: &mut SceneTree, bus: &mut Bus, n: NodeId, motion: Vec3) -> Result<(), String> {
     let (mut emitted, mut log) = (Vec::new(), Vec::new());
-    let mut ctx = crate::ScriptCtx { tree, node: n, time: 0.0, input: None, emitted: &mut emitted, log: &mut log, bus };
+    let mut ctx = crate::ScriptCtx { tree, node: n, time: 0.0, input: None, emitted: &mut emitted, log: &mut log, bus, world: None, spawner: None };
     SceneApi { ctx: &mut ctx }.slide_by(n, motion)
 }
 
@@ -479,14 +811,24 @@ fn is_inside(tree: &SceneTree, n: NodeId, ancestor: NodeId) -> bool {
 
 /// First thing hit by the segment from `a` to `b`: (node, point, distance 0..1).
 pub fn raycast(tree: &SceneTree, a: Vec3, b: Vec3, skip: Option<NodeId>) -> Option<(NodeId, Vec3, f32)> {
-    raycast_with(tree, &[], a, b, skip).map(|(n, p, t, _)| (n, p, t))
+    raycast_with(tree, &[], a, b, skip, None).map(|(n, p, t, _)| (n, p, t))
 }
 
 /// First thing hit by the segment from `a` to `b`: (node, point, distance
 /// 0..1, surface normal). Collision shapes give their body (as in Godot);
 /// areas and mesh nodes outside bodies are hit by their boxes; Mesh shapes
 /// by their triangles (`meshes`).
-pub fn raycast_with(tree: &SceneTree, meshes: &[collide::MeshCollider], a: Vec3, b: Vec3, skip: Option<NodeId>) -> Option<(NodeId, Vec3, f32, Vec3)> {
+///
+/// With a `mask`, only bodies on a layer in it are hit (their collision and
+/// Mesh shapes); areas and meshes outside bodies are passed through.
+pub fn raycast_with(tree: &SceneTree, meshes: &[collide::MeshCollider], a: Vec3, b: Vec3, skip: Option<NodeId>, mask: Option<u32>) -> Option<(NodeId, Vec3, f32, Vec3)> {
+    let on_mask = |body: NodeId| match mask {
+        None => true,
+        Some(m) => match tree.get(body).map(|x| x.kind) {
+            Some(NodeKind::StaticBody { body } | NodeKind::RigidBody { body } | NodeKind::KinematicBody { body }) => body.layer & m != 0,
+            _ => false,
+        },
+    };
     let d = b - a;
     let len = d.length();
     if len < 1e-9 {
@@ -507,11 +849,15 @@ pub fn raycast_with(tree: &SceneTree, meshes: &[collide::MeshCollider], a: Vec3,
         }
         let Some(node) = tree.get(n) else { continue };
         match node.kind {
-            NodeKind::CollisionShape { .. } => {
+            NodeKind::CollisionShape { disabled, .. } => {
                 let owner = collide::owner_of(tree, n).unwrap_or(n);
+                if mask.is_some() && (disabled || !on_mask(owner)) {
+                    continue;
+                }
                 keep(owner, collide::placed_shape(tree, n).and_then(|p| collide::ray_placed(a, dir, len, &p)));
             }
             NodeKind::MeshInstance { .. } if in_body(tree, n) => {}
+            _ if mask.is_some() => {}
             _ => {
                 if let Some((lo, hi)) = node_box(tree, n) {
                     keep(n, collide::ray_placed(a, dir, len, &box_at(lo, hi)));
@@ -520,7 +866,7 @@ pub fn raycast_with(tree: &SceneTree, meshes: &[collide::MeshCollider], a: Vec3,
         }
     }
     for (body, m) in meshes {
-        if !skip.is_some_and(|s| is_inside(tree, *body, s)) {
+        if !skip.is_some_and(|s| is_inside(tree, *body, s)) && on_mask(*body) {
             keep(*body, m.raycast(a, dir, len));
         }
     }
@@ -801,8 +1147,8 @@ impl SceneApi<'_, '_> {
     }
 }
 
-impl Api for SceneApi<'_, '_> {
-    fn get_prop(&mut self, n: NodeId, name: &str) -> Result<Val, String> {
+impl SceneApi<'_, '_> {
+    fn builtin_get_prop(&mut self, n: NodeId, name: &str) -> Result<Val, String> {
         let tree = &*self.ctx.tree;
         let node = tree.get(n).ok_or("this node was removed")?;
         if name == "text" {
@@ -821,6 +1167,34 @@ impl Api for SceneApi<'_, '_> {
         if let NodeKind::BoneIK { ik } = node.kind {
             if name == "influence" {
                 return Ok(Val::Float(ik.influence as f64));
+            }
+        }
+        match (node.kind, name) {
+            (NodeKind::PathFollow3D { progress, .. }, "progress") => return Ok(Val::Float(progress as f64)),
+            (NodeKind::PathFollow3D { progress, looping, .. }, "progress_ratio") => {
+                let len = node.parent().and_then(|p| rail_scene::baked_path(self.ctx.tree, p)).map_or(0.0, |b| b.length());
+                let r = if len > 0.0 { (if looping { progress.rem_euclid(len) } else { progress.clamp(0.0, len) }) / len } else { 0.0 };
+                return Ok(Val::Float(r as f64));
+            }
+            (NodeKind::PathFollow3D { looping, .. }, "loop" | "looping") => return Ok(Val::Bool(looping)),
+            (NodeKind::PathFollow3D { rotate, .. }, "rotate") => return Ok(Val::Bool(rotate)),
+            (NodeKind::Path3D { closed }, "closed") => return Ok(Val::Bool(closed)),
+            (NodeKind::Timer { wait_time, .. }, "wait_time") => return Ok(Val::Float(wait_time as f64)),
+            (NodeKind::Timer { one_shot, .. }, "one_shot") => return Ok(Val::Bool(one_shot)),
+            (NodeKind::Timer { autostart, .. }, "autostart") => return Ok(Val::Bool(autostart)),
+            (NodeKind::Timer { .. }, "time_left") => return Ok(Val::Float(self.ctx.bus.timers.iter().find(|t| t.0 == n && t.2).map_or(0.0, |t| t.1) as f64)),
+            (NodeKind::Light { intensity, .. } | NodeKind::SpotLight { intensity, .. }, "light_energy") => return Ok(Val::Float(intensity as f64)),
+            (NodeKind::Light { range, .. }, "omni_range") | (NodeKind::SpotLight { range, .. }, "spot_range") => return Ok(Val::Float(range as f64)),
+            (NodeKind::SpotLight { angle, .. }, "spot_angle") => return Ok(Val::Float(angle as f64)),
+            _ => {}
+        }
+        if let NodeKind::Camera { fov, near, far, current } = node.kind {
+            match name {
+                "fov" => return Ok(Val::Float(fov.to_degrees() as f64)),
+                "near" => return Ok(Val::Float(near as f64)),
+                "far" => return Ok(Val::Float(far as f64)),
+                "current" => return Ok(Val::Bool(current)),
+                _ => {}
             }
         }
         if let NodeKind::Camera2D { cam } = node.kind {
@@ -869,6 +1243,12 @@ impl Api for SceneApi<'_, '_> {
                 _ => {}
             }
         }
+        match (node.kind, name) {
+            (NodeKind::CollisionShape { disabled, .. }, "disabled") => return Ok(Val::Bool(disabled)),
+            (NodeKind::StaticBody { body } | NodeKind::RigidBody { body } | NodeKind::KinematicBody { body }, "collision_layer") => return Ok(Val::Int(body.layer as i64)),
+            (NodeKind::StaticBody { body } | NodeKind::RigidBody { body } | NodeKind::KinematicBody { body }, "collision_mask") => return Ok(Val::Int(body.mask as i64)),
+            _ => {}
+        }
         if matches!(name, "value" | "max_value" | "disabled" | "size" | "volume_db" | "pitch_scale" | "bus" | "playing") {
             return Err(format!("'{}' ({}) has no property '{name}'", node.name.as_str(), kind_label(&node.kind)));
         }
@@ -906,19 +1286,36 @@ impl Api for SceneApi<'_, '_> {
                     Val::Vec3(p)
                 }
             }
+            "global_rotation" => {
+                // The turns of the node and all its parents, together.
+                let mut q = t.rot;
+                let mut cur = node.parent();
+                while let Some(p) = cur {
+                    let Some(pl) = tree.local(p) else { break };
+                    q = pl.rot * q;
+                    cur = tree.get(p).and_then(|x| x.parent());
+                }
+                let e = to_euler(q);
+                if two {
+                    Val::Float(e.z as f64)
+                } else {
+                    Val::Vec3(e)
+                }
+            }
             "visible" => Val::Bool(node.visible),
             "name" => Val::str(node.name.as_str()),
             "color" => match node.kind {
                 NodeKind::MeshInstance { tint, .. } => Val::Color([tint.x, tint.y, tint.z, 1.0]),
                 NodeKind::Sprite2D { color, sheet, .. } | NodeKind::AnimatedSprite2D { color, sheet, .. } => Val::Color([color.x, color.y, color.z, sheet.opacity]),
                 NodeKind::Light { color, .. } => Val::Color([color.x, color.y, color.z, 1.0]),
+                NodeKind::SpotLight { color, .. } => Val::Color([color.x, color.y, color.z, 1.0]),
                 _ => return Err(format!("'{}' has no color", node.name.as_str())),
             },
             other => return Err(format!("a node has no property '{other}'")),
         })
     }
 
-    fn set_prop(&mut self, n: NodeId, name: &str, v: &Val) -> Result<(), String> {
+    fn builtin_set_prop(&mut self, n: NodeId, name: &str, v: &Val) -> Result<(), String> {
         let sprite_frames = match self.ctx.tree.get(n).map(|x| x.kind) {
             Some(NodeKind::AnimatedSprite2D { frames, .. }) => self.ctx.bus.sprite_frames.get(frames.0 as usize).cloned(),
             _ => None,
@@ -973,6 +1370,75 @@ impl Api for SceneApi<'_, '_> {
                 }
                 return Ok(());
             }
+        }
+        if let (NodeKind::PathFollow3D { mut progress, mut looping, mut rotate }, "progress" | "progress_ratio" | "loop" | "looping" | "rotate") = (node.kind, name) {
+            match name {
+                "progress" => progress = v.as_f64().ok_or("'progress' must be a number of meters")? as f32,
+                "progress_ratio" => {
+                    let r = v.as_f64().ok_or("'progress_ratio' must be a number (0 to 1)")? as f32;
+                    let len = node.parent().and_then(|p| rail_scene::baked_path(self.ctx.tree, p)).map_or(0.0, |b| b.length());
+                    progress = r * len;
+                }
+                "rotate" => rotate = v.truthy(),
+                _ => looping = v.truthy(),
+            }
+            if let Some(m) = self.tree().get_mut(n) {
+                m.kind = NodeKind::PathFollow3D { progress, looping, rotate };
+            }
+            return Ok(());
+        }
+        if let (NodeKind::Path3D { .. }, "closed") = (node.kind, name) {
+            if let Some(m) = self.tree().get_mut(n) {
+                m.kind = NodeKind::Path3D { closed: v.truthy() };
+            }
+            return Ok(());
+        }
+        if let (NodeKind::Timer { mut wait_time, mut one_shot, mut autostart }, "wait_time" | "one_shot" | "autostart") = (node.kind, name) {
+            match name {
+                "wait_time" => wait_time = v.as_f64().ok_or("'wait_time' must be a number of seconds")?.max(0.001) as f32,
+                "one_shot" => one_shot = v.truthy(),
+                _ => autostart = v.truthy(),
+            }
+            if let Some(m) = self.tree().get_mut(n) {
+                m.kind = NodeKind::Timer { wait_time, one_shot, autostart };
+            }
+            return Ok(());
+        }
+        if matches!((node.kind, name), (NodeKind::Light { .. } | NodeKind::SpotLight { .. }, "light_energy") | (NodeKind::Light { .. }, "omni_range") | (NodeKind::SpotLight { .. }, "spot_range" | "spot_angle")) {
+            let x = v.as_f64().ok_or_else(|| format!("'{name}' must be a number, not {}", v.ty().name()))?.max(0.0) as f32;
+            let kind = match node.kind {
+                NodeKind::Light { color, range, shadow, .. } if name == "light_energy" => NodeKind::Light { color, intensity: x, range, shadow },
+                NodeKind::Light { color, intensity, shadow, .. } => NodeKind::Light { color, intensity, range: x, shadow },
+                NodeKind::SpotLight { color, range, angle, shadow, .. } if name == "light_energy" => NodeKind::SpotLight { color, intensity: x, range, angle, shadow },
+                NodeKind::SpotLight { color, intensity, angle, shadow, .. } if name == "spot_range" => NodeKind::SpotLight { color, intensity, range: x, angle, shadow },
+                NodeKind::SpotLight { color, intensity, range, shadow, .. } => NodeKind::SpotLight { color, intensity, range, angle: x.clamp(1.0, 89.0), shadow },
+                k => k,
+            };
+            if let Some(m) = self.tree().get_mut(n) {
+                m.kind = kind;
+            }
+            return Ok(());
+        }
+        if let (NodeKind::Camera { mut fov, mut near, mut far, current }, "fov" | "near" | "far" | "current") = (node.kind, name) {
+            let f = |v: &Val| v.as_f64().map(|x| x as f32).ok_or_else(|| format!("'{name}' must be a number, not {}", v.ty().name()));
+            match name {
+                "fov" => fov = f(v)?.clamp(1.0, 179.0).to_radians(),
+                "near" => near = f(v)?.max(0.001),
+                "far" => far = f(v)?.max(0.01),
+                "current" => {
+                    if v.truthy() {
+                        make_camera_3d_current(self.tree(), n);
+                    } else if let Some(NodeKind::Camera { current, .. }) = self.tree().get_mut(n).map(|x| &mut x.kind) {
+                        *current = false;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if let Some(m) = self.tree().get_mut(n) {
+                m.kind = NodeKind::Camera { fov, near, far: far.max(near + 0.001), current };
+            }
+            return Ok(());
         }
         if let NodeKind::BoneIK { mut ik } = node.kind {
             if name == "influence" {
@@ -1073,6 +1539,35 @@ impl Api for SceneApi<'_, '_> {
                 return Ok(());
             }
         }
+        // A shape switched off: nothing collides with it and rays pass
+        // (a dead character); a body moved to other layers.
+        if let (NodeKind::CollisionShape { shape, flat, .. }, "disabled") = (node.kind, name) {
+            if let Some(m) = tree.get_mut(n) {
+                m.kind = NodeKind::CollisionShape { shape, flat, disabled: v.truthy() };
+            }
+            return Ok(());
+        }
+        if matches!(name, "collision_layer" | "collision_mask") {
+            let bits = v.as_f64().ok_or_else(|| format!("'{name}' must be a number (layer bits)"))? as i64 as u32;
+            let set = |mut b: rail_scene::Body| {
+                if name == "collision_layer" {
+                    b.layer = bits;
+                } else {
+                    b.mask = bits;
+                }
+                b
+            };
+            let kind = match node.kind {
+                NodeKind::StaticBody { body } => NodeKind::StaticBody { body: set(body) },
+                NodeKind::RigidBody { body } => NodeKind::RigidBody { body: set(body) },
+                NodeKind::KinematicBody { body } => NodeKind::KinematicBody { body: set(body) },
+                _ => return Err(format!("'{}' ({}) is not a body: no '{name}'", node.name.as_str(), kind_label(&node.kind))),
+            };
+            if let Some(m) = tree.get_mut(n) {
+                m.kind = kind;
+            }
+            return Ok(());
+        }
         if matches!(name, "value" | "max_value" | "disabled" | "size" | "volume_db" | "pitch_scale" | "bus" | "playing") {
             return Err(format!("'{}' ({}) has no property '{name}'", node.name.as_str(), kind_label(&node.kind)));
         }
@@ -1113,6 +1608,7 @@ impl Api for SceneApi<'_, '_> {
                         NodeKind::AnimatedSprite2D { texture, size, color: rgb, sheet, frames, playback }
                     }
                     NodeKind::Light { intensity, range, shadow, .. } => NodeKind::Light { color: rgb, intensity, range, shadow },
+                    NodeKind::SpotLight { intensity, range, angle, shadow, .. } => NodeKind::SpotLight { color: rgb, intensity, range, angle, shadow },
                     _ => return Err(format!("'{}' has no color", node.name.as_str())),
                 };
                 if let Some(m) = tree.get_mut(n) {
@@ -1127,7 +1623,7 @@ impl Api for SceneApi<'_, '_> {
         Ok(())
     }
 
-    fn node_call(&mut self, n: NodeId, m: &str, a: &[Val]) -> Result<Val, String> {
+    fn builtin_call(&mut self, n: NodeId, m: &str, a: &[Val]) -> Result<Val, String> {
         let text = |i: usize| a.get(i).and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| format!("{m}() needs text as argument {}", i + 1));
         if !self.ctx.tree.contains(n) {
             return Err(format!("cannot call {m}() on a node that was removed"));
@@ -1201,7 +1697,12 @@ impl Api for SceneApi<'_, '_> {
             "get_root_rotation" => Val::Float(self.ctx.bus.root_motions.iter().find(|r| r.0 == n).map_or(0.0, |r| r.2) as f64),
             "apply_impulse" => {
                 let v = vec3_of(a.first().unwrap_or(&Val::Null), "the impulse")?;
-                self.ctx.bus.requests.push(Request::Impulse(n, v));
+                // A Ragdoll3D shares it out over its bones.
+                if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::Ragdoll { .. })) {
+                    self.ctx.bus.requests.push(Request::RagdollImpulse(n, v));
+                } else {
+                    self.ctx.bus.requests.push(Request::Impulse(n, v));
+                }
                 Val::Null
             }
             "set_linear_velocity" => {
@@ -1212,15 +1713,39 @@ impl Api for SceneApi<'_, '_> {
             "raycast" => {
                 let from = vec3_of(a.first().unwrap_or(&Val::Null), "the start")?;
                 let to = vec3_of(a.get(1).unwrap_or(&Val::Null), "the end")?;
-                match raycast_with(self.ctx.tree, &self.ctx.bus.meshes, from, to, Some(n)) {
+                let mask = match a.get(2) {
+                    None | Some(Val::Null) => None,
+                    Some(v) => Some(v.as_f64().ok_or("raycast(from, to, mask): the mask must be a number (layer bits)")? as i64 as u32),
+                };
+                match raycast_with(self.ctx.tree, &self.ctx.bus.meshes, from, to, Some(n), mask) {
                     Some((hit, p, _, normal)) => Val::dict(vec![(Val::str("node"), Val::Node(hit)), (Val::str("position"), Val::Vec3(p)), (Val::str("normal"), Val::Vec3(normal))]),
                     None => Val::dict(Vec::new()),
                 }
             }
             "spawn_scene" => {
-                let parent = parent_of(self.ctx.tree, n).unwrap_or(n);
-                self.ctx.bus.requests.push(Request::Spawn { path: text(0)?, parent });
-                Val::Null
+                let parent = match a.get(1) {
+                    Some(Val::Node(p)) => *p,
+                    Some(Val::Null) | None => parent_of(self.ctx.tree, n).unwrap_or(n),
+                    Some(_) => return Err("spawn_scene(path, parent): the parent must be a node".into()),
+                };
+                let path = text(0)?;
+                let ctx = &mut *self.ctx;
+                match ctx.spawner.as_deref_mut() {
+                    // Made now: the script gets the new root back.
+                    Some(sp) => {
+                        let (ids, doc) = sp.spawn(ctx.tree, &path, parent).map_err(|e| format!("spawn_scene(\"{path}\"): {e}"))?;
+                        if let Some(w) = ctx.world.as_deref_mut() {
+                            w.attach_from_scene(&doc, &ids, &mut ctx.bus.groups, &mut |f| sp.read(f)).map_err(|e| format!("spawn_scene(\"{path}\"): {e}"))?;
+                        }
+                        let root = ids.first().copied();
+                        ctx.bus.requests.push(Request::Spawned(ids));
+                        root.map(Val::Node).unwrap_or_default()
+                    }
+                    None => {
+                        ctx.bus.requests.push(Request::Spawn { path, parent });
+                        Val::Null
+                    }
+                }
             }
             "change_scene" => {
                 self.ctx.bus.requests.push(Request::ChangeScene(text(0)?));
@@ -1232,6 +1757,104 @@ impl Api for SceneApi<'_, '_> {
             }
             "play_animation" => {
                 self.ctx.bus.requests.push(Request::Animation(n, text(0)?));
+                Val::Null
+            }
+            "get_path_length" | "get_point_count" | "get_point" | "set_point" | "add_point" | "clear_points" | "sample_path" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::Path3D { .. })) => {
+                let mut pts = rail_scene::path::parse_points(self.ctx.tree.text(n));
+                let idx = |i: usize, len: usize| -> Result<usize, String> {
+                    let k = a.get(i).and_then(|v| v.as_f64()).ok_or_else(|| format!("{m}: argument {} must be a point number", i + 1))? as i64;
+                    if k < 0 || k as usize >= len {
+                        return Err(format!("{m}: no point {k} (the path has {len})"));
+                    }
+                    Ok(k as usize)
+                };
+                let vec = |i: usize| a.get(i).and_then(|v| v.as_vec3()).ok_or_else(|| format!("{m}: argument {} must be a Vec3", i + 1));
+                match m {
+                    "get_path_length" => Val::Float(rail_scene::baked_path(self.ctx.tree, n).map_or(0.0, |b| b.length()) as f64),
+                    "get_point_count" => Val::Int(pts.len() as i64),
+                    "get_point" => Val::Vec3(pts[idx(0, pts.len())?]),
+                    "sample_path" => {
+                        let d = a.first().and_then(|v| v.as_f64()).ok_or("sample_path(distance): distance must be a number")? as f32;
+                        let b = rail_scene::baked_path(self.ctx.tree, n).unwrap_or_default();
+                        Val::Vec3(b.sample(d, b.closed).0)
+                    }
+                    _ => {
+                        match m {
+                            "set_point" => {
+                                let i = idx(0, pts.len())?;
+                                pts[i] = vec(1)?;
+                            }
+                            "add_point" => pts.push(vec(0)?),
+                            _ => pts.clear(),
+                        }
+                        self.tree().set_text(n, &rail_scene::path::points_text(&pts));
+                        Val::Null
+                    }
+                }
+            }
+            "make_current" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::Camera { .. })) => {
+                make_camera_3d_current(self.tree(), n);
+                Val::Null
+            }
+            "set_bone_rotation" | "set_bone_scale" => {
+                if !self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::MeshInstance { .. })) {
+                    return Err(format!("{m}() is for a MeshInstance3D that shows a skinned model"));
+                }
+                let bone = text(0)?;
+                let v = a.get(1).unwrap_or(&Val::Null);
+                if m == "set_bone_rotation" {
+                    let e = vec3_of(v, "the rotation (Vec3, radians)")?;
+                    self.ctx.bus.requests.push(Request::BoneRotation(n, bone, from_euler(e)));
+                } else {
+                    let s = match v {
+                        Val::Vec3(s) => *s,
+                        v => Vec3::splat(v.as_f64().ok_or_else(|| format!("set_bone_scale(): the scale must be a number or a Vec3, not {}", v.ty().name()))? as f32),
+                    };
+                    self.ctx.bus.requests.push(Request::BoneScale(n, bone, s));
+                }
+                Val::Null
+            }
+            "start_simulation" | "stop_simulation" | "is_simulating" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::Ragdoll { .. })) => match m {
+                "start_simulation" => {
+                    self.ctx.bus.requests.push(Request::Ragdoll(n, true));
+                    if !self.ctx.bus.ragdolls.contains(&n) {
+                        self.ctx.bus.ragdolls.push(n);
+                    }
+                    Val::Null
+                }
+                "stop_simulation" => {
+                    self.ctx.bus.requests.push(Request::Ragdoll(n, false));
+                    self.ctx.bus.ragdolls.retain(|x| *x != n);
+                    Val::Null
+                }
+                _ => Val::Bool(self.ctx.bus.ragdolls.contains(&n)),
+            },
+            "start" | "stop" | "is_stopped" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::Timer { .. })) => {
+                let Some(NodeKind::Timer { wait_time, .. }) = self.ctx.tree.get(n).map(|x| x.kind) else { unreachable!() };
+                let i = match self.ctx.bus.timers.iter().position(|t| t.0 == n) {
+                    Some(i) => i,
+                    None => {
+                        self.ctx.bus.timers.push((n, wait_time, false));
+                        self.ctx.bus.timers.len() - 1
+                    }
+                };
+                let t = &mut self.ctx.bus.timers[i];
+                match m {
+                    "start" => {
+                        let secs = a.first().and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(wait_time);
+                        *t = (n, secs.max(0.001), true);
+                        Val::Null
+                    }
+                    "stop" => {
+                        t.2 = false;
+                        Val::Null
+                    }
+                    _ => Val::Bool(!t.2),
+                }
+            }
+            "play_at" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::AudioSource { .. })) => {
+                let p = vec3_of(a.first().unwrap_or(&Val::Null), "play_at(position): the place (Vec3)")?;
+                self.ctx.bus.requests.push(Request::AudioPlayAt(n, p));
                 Val::Null
             }
             "play" | "stop" | "is_playing" if self.ctx.tree.get(n).is_some_and(|x| matches!(x.kind, NodeKind::AudioSource { .. })) => match m {
@@ -1396,6 +2019,30 @@ impl Api for SceneApi<'_, '_> {
                 let p = vec3_of(a.first().unwrap_or(&Val::Null), "the point")?;
                 Val::Vec3(self.ctx.bus.nav.closest_point(p).unwrap_or(p))
             }
+            "Input.get_joy_axis" => {
+                let axis = match a.first() {
+                    Some(Val::Str(s)) => match &**s {
+                        "left_x" => 0,
+                        "left_y" => 1,
+                        "right_x" => 2,
+                        "right_y" => 3,
+                        "trigger_left" => 4,
+                        "trigger_right" => 5,
+                        o => return Err(format!("Input.get_joy_axis(\"{o}\"): the axis is left_x, left_y, right_x, right_y, trigger_left or trigger_right")),
+                    },
+                    Some(v) => v.as_f64().map(|x| x as usize).filter(|x| *x < 6).ok_or("Input.get_joy_axis(axis): 0..5 or a name like \"left_x\"")?,
+                    None => 0,
+                };
+                Val::Float(self.ctx.input.map_or(0.0, |(_, st)| st.pad_axes[axis]) as f64)
+            }
+            "Input.get_joy_vector" => {
+                let st = self.ctx.input.map(|(_, st)| st.pad_axes).unwrap_or([0.0; 6]);
+                let right = a.first().and_then(|v| v.as_str()) == Some("right");
+                let (x, y) = if right { (st[2], st[3]) } else { (st[0], st[1]) };
+                let v = rail_math::Vec2::new(x, y);
+                Val::Vec2(if v.length() > 1.0 { v.normalize_or_zero() } else { v })
+            }
+            "Input.is_joy_connected" => Val::Bool(self.ctx.input.is_some_and(|(_, st)| st.pad_connected)),
             "Input.get_mouse_position" | "Input.get_mouse_motion" | "Input.get_mouse_wheel" => {
                 let st = self.ctx.input.map(|(_, st)| st);
                 let (mx, my, dx, dy, wheel) = st.map_or((0.0, 0.0, 0.0, 0.0, 0.0), |s| (s.mouse_x, s.mouse_y, s.mouse_dx, s.mouse_dy, s.wheel));
@@ -1416,6 +2063,54 @@ impl Api for SceneApi<'_, '_> {
                 Val::Null
             }
             "Input.is_mouse_captured" => Val::Bool(self.ctx.bus.mouse_captured),
+            "Game.quit" => {
+                self.ctx.bus.requests.push(Request::Quit);
+                Val::Null
+            }
+            "Game.set_paused" => {
+                self.ctx.bus.game_paused = a.first().is_some_and(|v| v.truthy());
+                Val::Null
+            }
+            "Game.is_paused" => Val::Bool(self.ctx.bus.game_paused),
+            "Game.set_time_scale" => {
+                let s = a.first().and_then(|v| v.as_f64()).ok_or("Game.set_time_scale(scale): a number (1 = normal, 0.5 = slow motion)")?;
+                self.ctx.bus.time_scale = (s as f32).clamp(0.0, 16.0);
+                Val::Null
+            }
+            "Game.get_time_scale" => Val::Float(self.ctx.bus.time_scale as f64),
+            "Game.get_fps" => Val::Float(self.ctx.bus.fps as f64),
+            "Game.set_locale" => {
+                let code = a.first().and_then(|v| v.as_str()).ok_or("Game.set_locale(\"tr\"): a language code from the translation files")?.to_string();
+                let ok = self.ctx.bus.i18n.set_locale(&code);
+                if ok {
+                    self.ctx.bus.locale_changed = true;
+                }
+                Val::Bool(ok)
+            }
+            "Game.get_locale" => Val::str(self.ctx.bus.i18n.locale()),
+            "Game.get_locales" => Val::array(self.ctx.bus.i18n.langs.iter().map(|l| Val::str(l)).collect()),
+            "Display.set_fullscreen" => {
+                let on = a.first().is_some_and(|v| v.truthy());
+                self.ctx.bus.fullscreen = on;
+                self.ctx.bus.requests.push(Request::Fullscreen(on));
+                Val::Null
+            }
+            "Display.is_fullscreen" => Val::Bool(self.ctx.bus.fullscreen),
+            "Display.set_window_size" => {
+                let n = |i: usize| a.get(i).and_then(|v| v.as_f64()).map(|x| x.clamp(160.0, 16384.0) as u32).ok_or("Display.set_window_size(width, height): numbers of pixels");
+                let (w, h) = (n(0)?, n(1)?);
+                self.ctx.bus.window_size = (w, h);
+                self.ctx.bus.requests.push(Request::WindowSize(w, h));
+                Val::Null
+            }
+            "Display.get_window_size" => Val::Vec2(rail_math::Vec2::new(self.ctx.bus.window_size.0 as f32, self.ctx.bus.window_size.1 as f32)),
+            "Display.set_vsync" => {
+                let on = a.first().is_some_and(|v| v.truthy());
+                self.ctx.bus.vsync = on;
+                self.ctx.bus.requests.push(Request::VSync(on));
+                Val::Null
+            }
+            "Display.is_vsync" => Val::Bool(self.ctx.bus.vsync),
             // Saving and loading (user:// and res://; see crate::storage).
             "Save.write" => {
                 let path = text(0)?;
@@ -1541,6 +2236,44 @@ impl Api for SceneApi<'_, '_> {
             "get_length" => Val::Float(self.playing_info(n).map_or(0.0, |p| p.length as f64)),
             "is_playing" => Val::Bool(self.playing_on(n).is_some()),
             "current_animation" => self.playing_on(n).map(|s| Val::str(&s)).unwrap_or(Val::str("")),
+            "get_forward" | "get_right" | "get_up" => {
+                let local = match m {
+                    "get_forward" => Vec3::new(0.0, 0.0, -1.0),
+                    "get_right" => Vec3::X,
+                    _ => Vec3::Y,
+                };
+                Val::Vec3(self.ctx.tree.global(n).map(|g| g.transform_vector(local).normalize_or_zero()).unwrap_or(local))
+            }
+            "tr" => {
+                let key = match a.first() {
+                    Some(Val::Str(s)) => s.to_string(),
+                    Some(v) => format!("{v}"),
+                    None => return Err("tr(\"KEY\"): the key to translate".into()),
+                };
+                Val::str(self.ctx.bus.i18n.tr(&key))
+            }
+            "tween_property" => {
+                // tween_property(node, "property", to, seconds, ease = "linear")
+                let target = match a.first() {
+                    Some(Val::Node(t)) => *t,
+                    _ => return Err("tween_property(node, \"property\", to, seconds): the first argument is the node".into()),
+                };
+                let prop = a.get(1).and_then(|v| v.as_str()).ok_or("tween_property(node, \"property\", to, seconds): the property's name is text")?.to_string();
+                let to = a.get(2).cloned().unwrap_or_default();
+                let duration = a.get(3).and_then(|v| v.as_f64()).ok_or("tween_property(node, \"property\", to, seconds): the time is a number of seconds")?.max(0.0) as f32;
+                let ease = match a.get(4).and_then(|v| v.as_str()) {
+                    None | Some("linear") => 0,
+                    Some("in") => 1,
+                    Some("out") => 2,
+                    Some("in_out") => 3,
+                    Some(o) => return Err(format!("tween_property(..., \"{o}\"): the ease is \"linear\", \"in\", \"out\" or \"in_out\"")),
+                };
+                let from = self.get_prop(target, &prop)?;
+                // A new tween of the same property replaces the old one.
+                self.ctx.bus.tweens.retain(|t| !(t.node == target && *t.prop == *prop));
+                self.ctx.bus.tweens.push(Tween { node: target, prop: prop.into(), from, to, time: 0.0, duration, ease });
+                Val::Float(duration as f64)
+            }
             "look_at" => {
                 let target = vec3_of(a.first().unwrap_or(&Val::Null), "the target")?;
                 let tree = self.tree();
@@ -1557,13 +2290,142 @@ impl Api for SceneApi<'_, '_> {
                 Val::Null
             }
             other => {
-                let e = format!("a node has no function '{other}'");
+                let e = format!("{NO_FUNCTION}'{other}'");
                 return Err(match super::error::suggest(other, super::compile::NODE_METHODS.iter().map(|x| x.0)) {
                     Some(h) => format!("{e} — {h}"),
                     None => e,
                 });
             }
         })
+    }
+
+    /// The name of `n` and its kind (for messages).
+    fn label(&self, n: NodeId) -> String {
+        match self.ctx.tree.get(n) {
+            Some(x) => format!("'{}' ({})", x.name.as_str(), type_label(&x.kind)),
+            None => "a removed node".into(),
+        }
+    }
+
+    /// Run `f` on the script of `n` (another node's script, from this one).
+    fn with_script<T>(&mut self, n: NodeId, f: impl FnOnce(&mut dyn crate::NodeScript, &mut crate::ScriptCtx) -> Result<T, String>) -> Result<crate::ScriptAt<T>, String> {
+        crate::with_script(self.ctx, n, f)
+    }
+
+    fn script_var_names(&mut self, n: NodeId) -> Vec<String> {
+        self.ctx.world.as_deref_mut().map(|w| w.var_names(n)).unwrap_or_default()
+    }
+
+    fn busy(&self, n: NodeId) -> String {
+        format!("the Rust script of {} is running the call that led here (A calls B, B calls back into A); return a value instead, or use a signal", self.label(n))
+    }
+
+    /// has_method / call / get / set on a node.
+    fn reflect(&mut self, n: NodeId, m: &str, a: &[Val]) -> Result<Val, String> {
+        let name = a.first().and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| format!("{m}() needs a name (text) as argument 1"))?;
+        match m {
+            "has_method" => {
+                let builtin = NODE_METHODS.iter().any(|x| x.0 == name) && !matches!(name.as_str(), "has_method" | "call" | "get" | "set");
+                let script = self.ctx.world.as_deref().is_some_and(|w| w.has_func(n, &name));
+                Ok(Val::Bool(builtin || script))
+            }
+            "call" => self.node_call(n, &name, &a[1..]),
+            "get" => self.get_prop(n, &name),
+            _ => {
+                let v = a.get(1).ok_or("set() needs a name and a value")?;
+                self.set_prop(n, &name, v)?;
+                Ok(Val::Null)
+            }
+        }
+    }
+}
+
+impl Api for SceneApi<'_, '_> {
+    /// Built-in properties of the node, or a variable of its script.
+    fn get_prop(&mut self, n: NodeId, name: &str) -> Result<Val, String> {
+        let mut busy = false;
+        let builtin_name = BUILTIN_PROPS.contains(&name);
+        if !builtin_name {
+            match self.with_script(n, |s, c| s.get_var(c, name))? {
+                crate::ScriptAt::Ran(Some(v)) => return Ok(v),
+                crate::ScriptAt::Busy => busy = true,
+                _ => {}
+            }
+        }
+        match self.builtin_get_prop(n, name) {
+            Err(e) if builtin_name && (e.contains("has no property") || e.contains("has no color")) => match self.with_script(n, |s, c| s.get_var(c, name))? {
+                crate::ScriptAt::Ran(Some(v)) => Ok(v),
+                crate::ScriptAt::Busy => Err(self.busy(n)),
+                _ => Err(e),
+            },
+            Err(_) if busy => Err(self.busy(n)),
+            Err(e) if e.contains("has no property") => {
+                let vars = self.script_var_names(n);
+                Err(match super::error::suggest(name, vars.iter().map(|s| s.as_str()).chain(NODE_PROPS.iter().map(|p| p.0))) {
+                    Some(h) => format!("{} has no property or script variable '{name}' — {h}", self.label(n)),
+                    None => format!("{} has no property or script variable '{name}'", self.label(n)),
+                })
+            }
+            r => r,
+        }
+    }
+
+    /// Built-in properties of the node, or a variable of its script.
+    fn set_prop(&mut self, n: NodeId, name: &str, v: &Val) -> Result<(), String> {
+        let mut busy = false;
+        let builtin_name = BUILTIN_PROPS.contains(&name);
+        if !builtin_name {
+            match self.with_script(n, |s, c| s.set_var(c, name, v))? {
+                crate::ScriptAt::Ran(true) => return Ok(()),
+                crate::ScriptAt::Busy => busy = true,
+                _ => {}
+            }
+        }
+        match self.builtin_set_prop(n, name, v) {
+            Err(e) if builtin_name && (e.contains("has no property") || e.contains("has no color")) => match self.with_script(n, |s, c| s.set_var(c, name, v))? {
+                crate::ScriptAt::Ran(true) => Ok(()),
+                crate::ScriptAt::Busy => Err(self.busy(n)),
+                _ => Err(e),
+            },
+            Err(_) if busy => Err(self.busy(n)),
+            Err(e) if e.contains("has no property") => Err(format!("{} has no property or script variable '{name}'", self.label(n))),
+            r => r,
+        }
+    }
+
+    /// A function of the node's script (it comes first), else a built-in
+    /// node method.
+    fn node_call(&mut self, n: NodeId, m: &str, a: &[Val]) -> Result<Val, String> {
+        if matches!(m, "has_method" | "call" | "get" | "set") {
+            return self.reflect(n, m, a);
+        }
+        let script_has = self.ctx.world.as_deref().is_some_and(|w| w.has_func(n, m));
+        if script_has {
+            if let crate::ScriptAt::Ran(Some(v)) = self.with_script(n, |s, c| s.call_func(c, m, a)).map_err(|e| format!("{m}() on {}:\n{e}", self.label(n)))? {
+                return Ok(v);
+            }
+        }
+        match self.builtin_call(n, m, a) {
+            Err(e) if e.starts_with(NO_FUNCTION) => {
+                // Rust plugins answer by name.
+                match self.with_script(n, |s, c| s.call_func(c, m, a))? {
+                    crate::ScriptAt::Ran(Some(v)) => Ok(v),
+                    crate::ScriptAt::Busy => Err(self.busy(n)),
+                    _ => {
+                        let funcs = self.ctx.world.as_deref_mut().map(|w| w.func_names(n)).unwrap_or_default();
+                        let hint = super::error::suggest(m, funcs.iter().map(|s| s.as_str()).chain(NODE_METHODS.iter().map(|x| x.0)));
+                        let mut msg = format!("{} has no function '{m}'", self.label(n));
+                        if let Some(h) = hint {
+                            msg = format!("{msg} — {h}");
+                        } else if !funcs.is_empty() {
+                            msg = format!("{msg} (its script has: {})", funcs.join(", "));
+                        }
+                        Err(msg)
+                    }
+                }
+            }
+            r => r,
+        }
     }
 
     fn input(&mut self, kind: &str, action: &str) -> bool {

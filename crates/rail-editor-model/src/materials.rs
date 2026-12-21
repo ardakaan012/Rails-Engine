@@ -6,7 +6,7 @@ use crate::scene::EditScene;
 use rail_math::{Mat4, Vec3};
 use rail_raster::{FrameParams, Framebuffer, Renderer, RendererConfig};
 use rail_render::{Material, Mesh, Shading, TextureStore};
-use rail_scene::{material_to_ron, parse_material};
+use rail_scene::{material_to_ron, parse_material, MaterialTextures};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,19 +17,18 @@ pub struct MaterialDoc {
     pub rel: String,
     /// Values; the texture handles in it are not used (see the paths).
     pub values: Material,
-    pub albedo_texture: String,
-    pub normal_texture: String,
+    pub textures: MaterialTextures,
 }
 
 impl MaterialDoc {
     pub fn load(base: &Path, rel: &str) -> Result<MaterialDoc, String> {
         let src = std::fs::read_to_string(base.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        let (values, albedo_texture, normal_texture) = parse_material(&src).map_err(|e| format!("{rel}: {e}"))?;
-        Ok(MaterialDoc { rel: rel.to_string(), values, albedo_texture, normal_texture })
+        let (values, textures) = parse_material(&src).map_err(|e| format!("{rel}: {e}"))?;
+        Ok(MaterialDoc { rel: rel.to_string(), values, textures })
     }
 
     pub fn to_ron(&self) -> String {
-        material_to_ron(&self.values, &self.albedo_texture, &self.normal_texture)
+        material_to_ron(&self.values, &self.textures)
     }
 
     pub fn save(&self, base: &Path) -> Result<(), String> {
@@ -43,8 +42,11 @@ impl EditScene {
     pub fn resolve_material(&mut self, doc: &MaterialDoc) -> Result<Material, String> {
         let mut m = doc.values;
         let tex = |s: &mut Self, p: &str| -> Result<_, String> { if p.trim().is_empty() { Ok(None) } else { s.lib.texture(p.trim()).map(Some) } };
-        m.albedo_texture = tex(self, &doc.albedo_texture)?;
-        m.normal_texture = tex(self, &doc.normal_texture)?;
+        m.albedo_texture = tex(self, &doc.textures.albedo)?;
+        m.normal_texture = tex(self, &doc.textures.normal)?;
+        m.metal_rough_texture = tex(self, &doc.textures.metal_rough)?;
+        m.occlusion_texture = tex(self, &doc.textures.occlusion)?;
+        m.emission_texture = tex(self, &doc.textures.emission)?;
         Ok(m)
     }
 
@@ -194,7 +196,7 @@ mod tests {
         assert_eq!(doc.values, Material::default());
         // Live: the library (what the viewport draws) follows the edits.
         doc.values.emission = Vec3::new(1.0, 0.0, 0.0);
-        doc.albedo_texture = "textures/t.png".into();
+        doc.textures.albedo = "textures/t.png".into();
         let rev = s.revision;
         let m = s.preview_material(&doc).unwrap();
         assert!(s.revision > rev);
@@ -207,7 +209,7 @@ mod tests {
         // Save: the file has the values.
         doc.save(&dir).unwrap();
         assert_eq!(MaterialDoc::load(&dir, &rel).unwrap(), doc);
-        doc.albedo_texture = "textures/missing.png".into();
+        doc.textures.albedo = "textures/missing.png".into();
         assert!(s.preview_material(&doc).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

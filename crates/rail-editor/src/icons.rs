@@ -75,3 +75,4 @@ pub const EYE: &str = "👁";
 pub const EYE_OFF: &str = "◌";
 pub const LOCK: &str = "🔒";
 pub const UNLOCK: &str = "🔓";
+pub const TIMER: &str = "⏱";

@@ -15,14 +15,18 @@ use rail_input::{ActionState, InputMap};
 use rail_math::{Mat4, Vec2, Vec3};
 use rail_raster::{replay, FrameParams};
 use rail_render::{DrawList, MeshStore};
-use rail_scene::{collect_draws_lod_with, current_camera, scene_sun, MeshLibrary, SUN_SCALE, NodeId, NodeKind, SceneDoc, SceneTree};
+use rail_scene::{current_camera, scene_sun, MeshLibrary, SUN_SCALE, NodeId, NodeKind, SceneDoc, SceneTree};
 pub use rail_script::{NodeScript, ScriptCtx, ScriptHost, Value};
+/// The script debugger across programs (game window or exported game ↔ editor).
+pub use rail_script::v2::debug_link;
+pub use rail_app::AppRequest;
 
 pub mod animation;
 pub mod debug_shapes;
 pub mod audio;
 pub mod game_host;
 pub mod physics;
+pub mod ragdoll;
 pub use game_host::{read_input_map, GameHost, OutputTap, PlaySession, StatsTicker, DESIGN_2D};
 use rail_ui::{Canvas, TextBuf};
 use std::fmt::Write as _;
@@ -95,6 +99,10 @@ pub fn pick_renderer(eng: &mut Engine, choice: RendererChoice, start_gpu: Option
     }
 }
 
+/// Most nodes a running scene holds (instanced scenes, spawned scenes and
+/// all their nodes counted in): a level of a few hundred prefabs.
+pub const SCENE_NODES: usize = 16384;
+
 /// Project settings (`project.rail`).
 #[derive(Clone, Debug)]
 pub struct Project {
@@ -114,6 +122,13 @@ pub struct Project {
     /// Wait for the screen's refresh (VSync) when the GPU draws in the
     /// window: no tearing, no frames the screen cannot show. Default on.
     pub vsync: bool,
+    /// Esc ends the game (`esc_quits: true`). Default off: Esc is the
+    /// game's own (a pause menu); close the window or call Game.quit().
+    pub esc_quits: bool,
+    /// The software renderer draws shadows of omni and spot lights with
+    /// Shadow on (`light_shadows: true`). Default off: they cost frame
+    /// time; the GPU draws them either way.
+    pub light_shadows: bool,
     /// Folder the project file lives in; scene paths are relative to it.
     pub dir: PathBuf,
 }
@@ -135,6 +150,8 @@ impl Project {
             renderer: v.get("renderer").and_then(|s| s.as_str()).and_then(RendererChoice::parse).unwrap_or_default(),
             user_dir: v.get("user_dir").and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             vsync: v.get("vsync").and_then(|b| b.as_bool()).unwrap_or(true),
+            esc_quits: v.get("esc_quits").and_then(|b| b.as_bool()).unwrap_or(false),
+            light_shadows: v.get("light_shadows").and_then(|b| b.as_bool()).unwrap_or(false),
             dir: dir.to_path_buf(),
         })
     }
@@ -204,6 +221,11 @@ pub struct SceneRunner {
     watched: Vec<(String, u8)>,
     pub clear_color: u32,
     pub fog: (f32, f32),
+    /// Software shadows of omni/spot lights (`Project::light_shadows`).
+    pub light_shadows: bool,
+    /// Window changes, VSync and quitting asked for by scripts, for the
+    /// frame loop (`Scene::app_requests`); the editor reads `Quit` too.
+    pub app_requests: Vec<rail_app::AppRequest>,
     pub paused: bool,
     /// Scripts asked for the cursor to be captured (mouse look):
     /// `Input.set_mouse_mode("captured")`. The window hides and locks it.
@@ -217,6 +239,15 @@ pub struct SceneRunner {
     pub last_error: Option<String>,
     text: TextBuf<120>,
     drawn: (usize, usize),
+    /// The card mesh and font atlas for Sprite3D / Label3D (made when a
+    /// scene first has them).
+    cards: Option<(rail_render::MeshHandle, Option<rail_render::TextureHandle>)>,
+    /// Texts shown translated: (node, its key, the text shown for it).
+    tr_texts: Vec<(NodeId, String, String)>,
+    /// Ragdoll3D simulations running.
+    ragdolls: Vec<ragdoll::Ragdoll>,
+    /// LightmapGI: the baked light of the scene's static meshes.
+    pub lightmaps: rail_scene::lightmap::Lightmaps,
     /// Static and rigid bodies of the scene (3D), stepped at 60 Hz.
     pub physics: physics::ScenePhysics,
     /// The scene's Animators.
@@ -227,6 +258,8 @@ pub struct SceneRunner {
     sprite_events: Vec<(NodeId, rail_scene::SpriteEvent)>,
     /// What particles are drawn with (made when a scene has some).
     particle_look: Option<rail_scene::ParticleLook>,
+    /// Seconds of game time since the scene started (wind sways with it).
+    pub clock: f32,
     /// The round image of soft 2D particles (when the scene has some).
     pub dot_2d: Option<rail_render::TextureHandle>,
     /// A panorama sky's ambient colors: (texture, version, colors).
@@ -271,6 +304,11 @@ struct UiKeys {
     enter: bool,
     up: bool,
     down: bool,
+    backspace: bool,
+    /// Text typed this frame (for a LineEdit).
+    text: [char; 16],
+    text_len: u8,
+    wheel: f32,
 }
 
 impl SceneRunner {
@@ -286,7 +324,7 @@ impl SceneRunner {
         let path = path.as_ref().to_path_buf();
         let base = base.as_ref().to_path_buf();
         let mut r = SceneRunner {
-            tree: SceneTree::new(4096),
+            tree: SceneTree::new(SCENE_NODES),
             meshes: MeshStore::new(),
             lib: MeshLibrary::new(&base),
             scripts: ScriptHost::new(),
@@ -298,7 +336,9 @@ impl SceneRunner {
             watcher: FileWatcher::new(0.5),
             watched: Vec::new(),
             clear_color: 0x0020_2830,
+            light_shadows: false,
             fog: (40.0, 90.0),
+            app_requests: Vec::new(),
             paused: false,
             mouse_captured: false,
             view_size: Vec2::new(1280.0, 720.0),
@@ -307,11 +347,16 @@ impl SceneRunner {
             last_error: None,
             text: TextBuf::new(),
             drawn: (0, 0),
+            cards: None,
+            tr_texts: Vec::new(),
+            ragdolls: Vec::new(),
+            lightmaps: Default::default(),
             physics: physics::ScenePhysics::new(),
             anims: animation::Animations::default(),
             particles: rail_scene::SceneParticles::default(),
             sprite_events: Vec::new(),
             particle_look: None,
+            clock: 0.0,
             dot_2d: None,
             pano_ambient: std::cell::Cell::new(None),
             ui_layout: Default::default(),
@@ -328,6 +373,7 @@ impl SceneRunner {
         r.sync_audio_buses();
         // user:// and res:// for Save.*: the project's save folder.
         r.scripts.bus.storage = rail_script::storage::Storage::new(&r.base, Project::user_folder_of(&r.base));
+        r.load_translations();
         r.reload()?;
         Ok(r)
     }
@@ -347,6 +393,35 @@ impl SceneRunner {
 
     /// (Re)load the scene file: new tree, fresh scripts. On error the
     /// current scene keeps running.
+    /// With a LightmapGI: its baked light (`scene.lightmap/` next to the
+    /// scene file), when it was baked.
+    fn load_lightmaps(&mut self) {
+        self.lightmaps = Default::default();
+        if !self.tree.iter().any(|(_, n)| matches!(n.kind, NodeKind::Lightmap { .. })) {
+            return;
+        }
+        let dir = rail_scene::lightmap::lightmap_dir(&self.path);
+        if !dir.join("lightmap.ron").exists() {
+            self.scripts.log.push("LightmapGI: not baked yet (Bake in its Inspector)".into());
+            return;
+        }
+        match rail_scene::lightmap::load(&dir) {
+            Ok(b) => {
+                let lib = &mut self.lib;
+                let mut add = |img: rail_render::Image| {
+                    let t = lib.add_texture(img);
+                    lib.set_texture_sampler(t, rail_render::Sampler { linear: true, repeat: false });
+                    t
+                };
+                self.lightmaps = rail_scene::lightmap::apply(&b, &self.tree, self.tree.root(), &mut self.meshes, &mut add);
+                if !self.lightmaps.stale.is_empty() {
+                    self.scripts.log.push(format!("LightmapGI: {} baked mesh(es) changed since the bake; bake again", self.lightmaps.stale.len()));
+                }
+            }
+            Err(e) => self.scripts.log.push(format!("LightmapGI: {e}")),
+        }
+    }
+
     /// Scripts' moves and rays see the static bodies' Mesh shapes (only
     /// copied when they changed).
     fn share_mesh_colliders(&mut self) {
@@ -358,11 +433,12 @@ impl SceneRunner {
     pub fn reload(&mut self) -> Result<(), String> {
         let src = std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
         let doc = SceneDoc::parse(&src, &mut self.lib.bind(&mut self.meshes)).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let mut tree = SceneTree::new(4096);
+        let mut tree = SceneTree::new(SCENE_NODES);
         let root = tree.root();
-        let ids = doc.instantiate(&mut tree, root).ok_or("scene too large (4096 nodes max)")?;
+        let ids = doc.instantiate(&mut tree, root).ok_or_else(|| format!("scene too large ({SCENE_NODES} nodes max, instanced scenes counted in)"))?;
         let mut scripts = ScriptHost::new();
         scripts.bus.storage = self.scripts.bus.storage.clone();
+        scripts.bus.i18n = std::mem::take(&mut self.scripts.bus.i18n);
         (self.setup)(&mut scripts);
         let base = self.base.clone();
         let mut script_files = Vec::new();
@@ -379,6 +455,7 @@ impl SceneRunner {
         self.doc = doc;
         self.ids = ids;
         self.physics = physics::ScenePhysics::build(&self.tree, &self.meshes);
+        self.ragdolls.clear();
         self.share_mesh_colliders();
         self.scripts.bus.nav = rail_scene::SceneNav::build(&self.tree, &self.physics.mesh_colliders);
         let (anims, errors) = animation::Animations::build(&self.tree, &self.lib);
@@ -389,7 +466,10 @@ impl SceneRunner {
         self.scripts.bus.tile_cells = self.lib.all_tile_cells().to_vec();
         self.physics.add_tiles(&self.tree, &self.scripts.bus.tile_cells);
         self.scripts.bus.view2d.follow(&self.tree, 0.0);
+        self.load_lightmaps();
         self.fit_draw_list();
+        self.tr_texts.clear();
+        self.translate_texts();
         // Watch list: scene, scripts, imported mesh files.
         self.watcher = FileWatcher::new(0.5);
         self.watched.clear();
@@ -450,7 +530,8 @@ impl SceneRunner {
     /// Advance scripts by `dt` (no hot-reload polling; used by the editor).
     pub fn step_scripts(&mut self, dt: f32, input: Option<&ActionState>) {
         let map = self.input_map;
-        self.scripts.update(&mut self.tree, dt, input.map(|a| (&map, a)));
+        let mut spawner = RunSpawner { base: &self.base, lib: &mut self.lib, meshes: &mut self.meshes };
+        self.scripts.update_with(&mut self.tree, dt, input.map(|a| (&map, a)), Some(&mut spawner));
         if let Some(e) = self.scripts.errors.drain(..).next_back() {
             self.last_error = Some(e);
         }
@@ -488,13 +569,38 @@ impl SceneRunner {
             enter: raw.is_down(Key::Enter),
             up: raw.is_down(Key::Up),
             down: raw.is_down(Key::Down),
+            backspace: raw.is_down(Key::Backspace),
+            text: {
+                let mut t = ['\0'; 16];
+                for (i, c) in raw.text().iter().take(16).enumerate() {
+                    t[i] = *c;
+                }
+                t
+            },
+            text_len: raw.text().len().min(16) as u8,
+            wheel: raw.wheel,
         };
     }
 
     fn push_ui_events(&mut self, ev: &[rail_ui::scene_ui::UiEvent]) {
+        use rail_scene::Widget;
+        use rail_script::v2::Val;
+        use rail_ui::scene_ui::UiEvent;
         for e in ev {
             let (n, name) = e.signal();
-            self.scripts.bus.incoming.push((n, name.into(), Vec::new()));
+            let widget = match self.tree.get(n).map(|x| x.kind) {
+                Some(NodeKind::Control { widget, .. }) => Some(widget),
+                _ => None,
+            };
+            // The new value goes with the signal, as in Godot.
+            let args = match (e, widget) {
+                (UiEvent::ValueChanged(_), Some(Widget::Slider { value, .. })) => vec![Val::Float(value as f64)],
+                (UiEvent::Toggled(_), Some(Widget::CheckBox { checked, .. })) => vec![Val::Bool(checked)],
+                (UiEvent::TextChanged(_) | UiEvent::TextSubmitted(_), _) => vec![Val::str(self.tree.text(n))],
+                (UiEvent::ItemSelected(_), Some(Widget::OptionButton { selected, .. })) => vec![Val::Int(selected as i64)],
+                _ => Vec::new(),
+            };
+            self.scripts.bus.incoming.push((n, name.into(), args));
         }
     }
 
@@ -514,8 +620,12 @@ impl SceneRunner {
             next: (k.tab && !p.tab && !k.shift) || (focused && k.down && !p.down),
             prev: (k.tab && !p.tab && k.shift) || (focused && k.up && !p.up),
             activate: k.enter && !p.enter,
+            text: k.text,
+            text_len: k.text_len,
+            backspace: k.backspace && !p.backspace,
+            wheel: k.wheel,
         };
-        let ev = rail_ui::scene_ui::interact(&self.tree, &self.ui_layout, &mut self.ui_state, &input);
+        let ev = rail_ui::scene_ui::interact(&mut self.tree, &self.ui_layout, &mut self.ui_state, &input);
         self.push_ui_events(&ev);
         self.scripts.bus.ui_focus = self.ui_state.focus;
     }
@@ -605,6 +715,10 @@ impl SceneRunner {
     fn apply_root_motion(&mut self) {
         for i in 0..self.anims.root_moves.len() {
             let m = self.anims.root_moves[i];
+            // A ragdoll lies where physics puts it: no walking.
+            if self.ragdolls.iter().any(|r| r.mesh == m.model) {
+                continue;
+            }
             let Some(g) = self.tree.global(m.model) else { continue };
             let w = g.transform_vector(m.motion.offset);
             let offset = Vec3::new(w.x, 0.0, w.z);
@@ -676,6 +790,7 @@ impl SceneRunner {
     fn handle_requests(&mut self) {
         use rail_script::v2::api::Request;
         let requests: Vec<Request> = std::mem::take(&mut self.scripts.bus.requests);
+        self.scripts.bus.detached.clear();
         for r in requests {
             let res: Result<(), String> = match r {
                 Request::Free(n) => {
@@ -687,6 +802,26 @@ impl SceneRunner {
                     Ok(())
                 }
                 Request::Spawn { path, parent } => self.spawn(&path, parent),
+                Request::Quit => {
+                    self.app_requests.push(rail_app::AppRequest::Quit);
+                    Ok(())
+                }
+                Request::Fullscreen(on) => {
+                    self.app_requests.push(rail_app::AppRequest::Window(rail_app::WindowRequest::Fullscreen(on)));
+                    Ok(())
+                }
+                Request::WindowSize(w, h) => {
+                    self.app_requests.push(rail_app::AppRequest::Window(rail_app::WindowRequest::Size(w, h)));
+                    Ok(())
+                }
+                Request::VSync(on) => {
+                    self.app_requests.push(rail_app::AppRequest::VSync(on));
+                    Ok(())
+                }
+                Request::Spawned(_) => {
+                    self.after_spawn();
+                    Ok(())
+                }
                 Request::ChangeScene(path) => {
                     let rel = path.trim_start_matches("res://").to_string();
                     let old = std::mem::replace(&mut self.path, self.base.join(&rel));
@@ -698,6 +833,10 @@ impl SceneRunner {
                 }
                 Request::AudioPlay(n, from) => {
                     self.audio.play_node(&self.tree, &self.lib, n, from);
+                    Ok(())
+                }
+                Request::AudioPlayAt(n, p) => {
+                    self.audio.play_node_at(&self.tree, &self.lib, n, p);
                     Ok(())
                 }
                 Request::AudioStop(n) => {
@@ -740,6 +879,17 @@ impl SceneRunner {
                     self.particles.request(n, rail_scene::ParticleRequest::Burst(count));
                     Ok(())
                 }
+                Request::Ragdoll(n, on) => self.ragdoll(n, on),
+                Request::BoneRotation(n, bone, r) => self.anims.set_bone_extra(&mut self.tree, &self.lib, &mut self.meshes, n, &bone, Some(r), None),
+                Request::BoneScale(n, bone, s) => self.anims.set_bone_extra(&mut self.tree, &self.lib, &mut self.meshes, n, &bone, None, Some(s)),
+                Request::BoneScaleIndex(n, bone, s) => self.anims.set_bone_extra_at(&mut self.tree, &self.lib, &mut self.meshes, n, bone as usize, None, Some(s)),
+                Request::DetachBonePart { mesh, bone, impulse, mass, layer, mask } => self.detach_part(mesh, bone, impulse, mass, layer, mask),
+                Request::RagdollImpulse(n, v) => {
+                    if let Some(r) = self.ragdolls.iter().find(|r| r.node == n) {
+                        r.push(&mut self.physics.world, v);
+                    }
+                    Ok(())
+                }
                 Request::AnimationSeek(n, t) => self.anims.seek(&self.tree, n, t),
                 Request::AnimationSpeed(n, s) => self.anims.set_speed(&mut self.tree, n, s),
                 Request::TreeParam(n, p, v) => self.anims.set_param(&self.tree, n, &p, v),
@@ -763,6 +913,116 @@ impl SceneRunner {
         }
     }
 
+    /// Start (`on`) or stop a Ragdoll3D's simulation.
+    fn ragdoll(&mut self, n: NodeId, on: bool) -> Result<(), String> {
+        if let Some(i) = self.ragdolls.iter().position(|r| r.node == n) {
+            if on {
+                return Ok(());
+            }
+            let r = self.ragdolls.remove(i);
+            r.remove(&mut self.physics.world);
+            if let Some((owner, layer, mask)) = r.owner {
+                self.physics.body_layers(owner, Some((layer, mask)));
+            }
+            return Ok(());
+        }
+        if !on {
+            return Ok(());
+        }
+        let Some(NodeKind::Ragdoll { mass, thickness }) = self.tree.get(n).map(|x| x.kind) else { return Err("start_simulation(): not a Ragdoll3D".into()) };
+        let mesh = self.tree.get(n).and_then(|x| x.parent()).ok_or("Ragdoll3D: put it under an animated MeshInstance3D")?;
+        let (model, globals) = self.anims.bone_globals(&mut self.tree, &self.lib, &mut self.meshes, mesh).ok_or("Ragdoll3D: the node above is not an animated (skinned) MeshInstance3D")?;
+        self.tree.update_transforms();
+        let mesh_global = self.tree.global(mesh).unwrap_or(Mat4::IDENTITY);
+        let mut r = ragdoll::build(&mut self.physics.world, n, mesh, &mesh_global, &model, &globals, mass, thickness)?;
+        // The character's own body (around the model) would push the bones
+        // apart: no collisions for it while the ragdoll runs.
+        let mut up = self.tree.get(mesh).and_then(|x| x.parent());
+        while let Some(a) = up {
+            if let Some((layer, mask)) = self.physics.body_layers(a, Some((0, 0))) {
+                r.owner = Some((a, layer, mask));
+                break;
+            }
+            up = self.tree.get(a).and_then(|x| x.parent());
+        }
+        self.ragdolls.push(r);
+        Ok(())
+    }
+
+    /// Bone poses for the plugins that watch skinned models
+    /// (`bus.bones.watch(node)`): the world matrix of every bone, after
+    /// animation, IK and ragdoll. Buffers are kept between frames.
+    fn fill_bone_poses(&mut self) {
+        let watched = self.scripts.bus.bones.watched_mut();
+        if watched.is_empty() {
+            return;
+        }
+        let mut list = std::mem::take(watched);
+        list.retain(|w| self.tree.contains(w.node));
+        for w in &mut list {
+            if !self.anims.bone_world_into(&mut self.tree, &self.lib, &mut self.meshes, w.node, &mut w.world, &mut w.names) {
+                w.world.clear();
+            }
+        }
+        *self.scripts.bus.bones.watched_mut() = list;
+    }
+
+    /// Split off what `bone` (and the bones below it) move on the skinned
+    /// model `n`: a RigidBody at the part's place with a box around it and
+    /// the part's mesh, pushed by `impulse`; the bone is hidden on `n`.
+    fn detach_part(&mut self, n: NodeId, bone: u16, impulse: Vec3, mass: f32, layer: u32, mask: u32) -> Result<(), String> {
+        let Some(NodeKind::MeshInstance { tint, shading, material, .. }) = self.tree.get(n).map(|x| x.kind) else {
+            return Err("detach: not a MeshInstance3D".into());
+        };
+        let mut part = self.anims.part_mesh(&mut self.tree, &self.lib, &mut self.meshes, n, bone as usize).ok_or_else(|| format!("detach: the model has no part on bone {bone}"))?;
+        // The body's origin: the middle of the part's box.
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        for v in &part.vertices {
+            lo = lo.min(v.pos);
+            hi = hi.max(v.pos);
+        }
+        let mid = (lo + hi) * 0.5;
+        for v in &mut part.vertices {
+            v.pos -= mid;
+        }
+        part.recompute_bounds();
+        let half = ((hi - lo) * 0.5).max(Vec3::splat(0.03));
+        let g = self.tree.global(n).unwrap_or(Mat4::IDENTITY) * Mat4::translation(mid);
+        let (pos, rot, scale) = g.to_trs();
+        let handle = self.meshes.add(part);
+        let name = format!("{}_part{bone}", self.tree.get(n).map_or("model", |x| x.name.as_str()));
+        let root = self.tree.root();
+        let parent = self.tree.children(root).next().unwrap_or(root);
+        let body = rail_scene::Body { layer, mask, mass: mass.max(0.05), ..rail_scene::Body::DEFAULT };
+        let at = rail_scene::Transform::new(pos, rot.normalize(), scale);
+        let b = self.tree.add(parent, &name, NodeKind::RigidBody { body }, at).ok_or("detach: the scene is full")?;
+        self.tree.add(b, "Shape", NodeKind::CollisionShape { shape: rail_scene::Shape::Box { half }, flat: false, disabled: false }, rail_scene::Transform::default()).ok_or("detach: the scene is full")?;
+        self.tree.add(b, "Mesh", NodeKind::MeshInstance { mesh: handle, tint, shading, material }, rail_scene::Transform::default()).ok_or("detach: the scene is full")?;
+        self.tree.update_transforms();
+        self.physics.add_missing(&self.tree, &self.meshes);
+        self.physics.set_velocity(b, impulse / body.mass);
+        self.fit_draw_list();
+        self.anims.set_bone_extra_at(&mut self.tree, &self.lib, &mut self.meshes, n, bone as usize, None, Some(Vec3::ZERO))?;
+        self.scripts.bus.detached.push((n, bone, b));
+        self.scripts.bus.incoming.push((n, "part_detached".into(), vec![rail_script::v2::Val::Node(b), rail_script::v2::Val::Int(bone as i64)]));
+        Ok(())
+    }
+
+    /// The bones of running ragdolls follow their bodies.
+    fn follow_ragdolls(&mut self) {
+        self.ragdolls.retain(|r| self.tree.contains(r.node) && self.tree.contains(r.mesh));
+        for i in 0..self.ragdolls.len() {
+            let mesh = self.ragdolls[i].mesh;
+            let mesh_global = self.tree.global(mesh).unwrap_or(Mat4::IDENTITY);
+            let g = self.ragdolls[i].bone_globals(&self.physics.world, &mesh_global);
+            self.anims.set_bone_globals(&mut self.tree, &self.lib, &mut self.meshes, mesh, &g);
+        }
+        if !self.ragdolls.is_empty() {
+            self.tree.update_transforms();
+        }
+    }
+
     /// Add the scene file `path` (`res://` = the project folder) under `parent`.
     fn spawn(&mut self, path: &str, parent: NodeId) -> Result<(), String> {
         let rel = path.trim_start_matches("res://");
@@ -771,6 +1031,34 @@ impl SceneRunner {
         let ids = doc.instantiate(&mut self.tree, parent).ok_or_else(|| format!("spawn_scene(\"{path}\"): the scene is too large"))?;
         let base = self.base.clone();
         self.scripts.attach_from_scene(&doc, &ids, &mut |f| Self::read_rel(&base, f))?;
+        self.after_spawn();
+        Ok(())
+    }
+
+    /// Sprite3D and Label3D nodes into the draw list (the card mesh and the
+    /// font atlas are made the first time they are needed).
+    fn collect_cards(&mut self, view: &Mat4) {
+        let has = |k: fn(&NodeKind) -> bool| self.tree.iter().any(|(_, n)| k(&n.kind));
+        if self.cards.is_none() {
+            if !has(|k| matches!(k, NodeKind::Sprite3D { .. } | NodeKind::Label3D { .. } | NodeKind::Decal { .. })) {
+                return;
+            }
+            self.cards = Some((self.meshes.add(rail_render::Mesh::card()), None));
+        }
+        let Some((card, mut atlas)) = self.cards else { return };
+        let font = rail_ui::SdfFont::builtin();
+        if atlas.is_none() && has(|k| matches!(k, NodeKind::Label3D { .. })) {
+            atlas = Some(self.lib.add_texture(font.atlas_image()));
+            self.cards = Some((card, atlas));
+        }
+        let glyph = |c: char| font.card_glyph(c);
+        let cf = atlas.map(|t| rail_scene::CardFont { texture: t, em: font.em, ascent: font.ascent, line_height: font.line_height, glyph: &glyph });
+        rail_scene::collect_cards(&self.tree, self.lib.texture_store(), view, card, cf.as_ref(), &mut self.list);
+    }
+
+    /// New nodes are in the tree (and their scripts attached): give them
+    /// bodies, animations, particles, tiles.
+    fn after_spawn(&mut self) {
         self.tree.update_transforms();
         self.physics.add_missing(&self.tree, &self.meshes);
         self.share_mesh_colliders();
@@ -787,7 +1075,55 @@ impl SceneRunner {
         self.scripts.bus.tile_cells.extend(self.lib.all_tile_cells().iter().skip(have).cloned());
         self.physics.add_tiles(&self.tree, &self.scripts.bus.tile_cells);
         self.fit_draw_list();
-        Ok(())
+        self.translate_texts();
+    }
+
+    /// Read `translations/*.csv` and pick the language: `locale:` in
+    /// project.rail, else the files' first one. Errors go to the log.
+    pub fn load_translations(&mut self) {
+        let (mut t, errors) = rail_script::i18n::Translations::load(&self.base);
+        let wanted = std::fs::read_to_string(self.base.join("project.rail")).ok().and_then(|s| rail_assets::parse_ron(&s).ok()).and_then(|v| v.get("locale").and_then(|l| l.as_str()).map(str::to_string));
+        if let Some(l) = wanted.filter(|l| !l.trim().is_empty()) {
+            if !t.set_locale(&l) && !t.is_empty() {
+                self.scripts.log.push(format!("project.rail: no '{l}' column in translations/*.csv"));
+            }
+        }
+        self.scripts.log.extend(errors);
+        self.scripts.bus.i18n = t;
+        self.scripts.bus.locale_changed = true;
+    }
+
+    /// Labels, Buttons and Label3Ds whose text is a translation key show
+    /// the text in the chosen language (again after Game.set_locale). A
+    /// text a script has since set is left as the script set it.
+    fn translate_texts(&mut self) {
+        let t = &self.scripts.bus.i18n;
+        if t.is_empty() {
+            return;
+        }
+        // Known ones: the language may have changed.
+        let mut keep = Vec::with_capacity(self.tr_texts.len());
+        for (id, key, shown) in std::mem::take(&mut self.tr_texts) {
+            if self.tree.get(id).is_none() || self.tree.text(id) != shown {
+                continue;
+            }
+            let now = t.tr(&key).to_string();
+            self.tree.set_text(id, &now);
+            keep.push((id, key, now));
+        }
+        self.tr_texts = keep;
+        // New ones.
+        let ids: Vec<NodeId> = self.tree.iter().filter(|(_, n)| matches!(n.kind, NodeKind::Control { .. } | NodeKind::Label3D { .. })).map(|(id, _)| id).collect();
+        for id in ids {
+            let text = self.tree.text(id);
+            if text.is_empty() || !t.has_key(text) || self.tr_texts.iter().any(|x| x.0 == id) {
+                continue;
+            }
+            let key = text.to_string();
+            let now = t.tr(&key).to_string();
+            self.tree.set_text(id, &now);
+            self.tr_texts.push((id, key, now));
+        }
     }
 
     /// Room in the draw list for the meshes and every particle, and what
@@ -796,7 +1132,13 @@ impl SceneRunner {
         if self.dot_2d.is_none() && self.tree.iter().any(|(_, n)| matches!(n.kind, NodeKind::Particles2D { .. })) {
             self.dot_2d = Some(self.lib.particle_dot_2d());
         }
-        self.list.ensure_capacity(4096 + self.particles.capacity());
+        // A Label3D draws one card per letter (room for its text to grow).
+        let cards: usize = self.tree.iter().map(|(id, n)| match n.kind {
+            NodeKind::Label3D { .. } => 64 + 2 * self.tree.text(id).len(),
+            NodeKind::Sprite3D { .. } | NodeKind::Decal { .. } => 1,
+            _ => 0,
+        }).sum();
+        self.list.ensure_capacity(4096 + self.particles.capacity() + cards + rail_scene::multimesh_draws(&self.tree));
         if !self.particles.is_empty() {
             self.particle_look = Some(self.lib.particle_look(&mut self.meshes));
         }
@@ -858,13 +1200,18 @@ impl SceneRunner {
             ..Default::default()
         };
         self.apply_sun(eng);
+        rail_scene::scene_local_lights(&self.tree, eye, &mut eng.r.local_lights);
         let sky = self.apply_environment(eng, &mut params);
         let look = rail_scene::scene_look(&self.tree);
-        params.tone = look.filmic.then(|| rail_raster::ToneCurve::filmic(look.exposure));
+        params.tone = rail_raster::ToneCurve::for_look(&look);
+        params.height_fog = look.fog;
+        params.wind = look.wind;
+        params.time = self.clock;
         eng.r.sky_ambient = rail_raster::sky_ambient_for(sky.as_ref(), &look);
         self.list.clear();
-        self.drawn = collect_draws_lod_with(&self.tree, &self.meshes, Some(self.lib.materials()), eye, &mut self.list);
+        self.drawn = rail_scene::collect_draws_lod_lit(&self.tree, &self.meshes, Some(self.lib.materials()), eye, Some(&self.lightmaps), &mut self.list);
         self.particles.collect(&self.tree, &view, self.particle_look, &mut self.list);
+        self.collect_cards(&view);
         if eng.gpu.is_some() {
             // The same frame, described for the GPU.
             let desc = rail_render::FrameDesc {
@@ -880,12 +1227,15 @@ impl SceneRunner {
                 shadow: eng.r.shadow,
                 sky,
                 look,
+                local_lights: eng.r.local_lights,
+                time: self.clock,
             };
             if eng.render_gpu(&desc, &self.meshes, &self.list, Some(self.lib.textures())) {
                 return;
             }
         }
         params.sky = sky.map(|s| rail_raster::SkyDraw::new(s.kind, s.energy, &view, &proj, eng.r.light_dir, s.sun_color, s.sun_degrees));
+        eng.r.light_shadows = self.light_shadows;
         eng.r.begin_frame(&view, &proj, params);
         eng.r.set_textures(Some(self.lib.textures()));
         replay(&mut eng.r, &self.meshes, &self.list);
@@ -960,6 +1310,10 @@ impl Scene for SceneRunner {
         self.mouse_captured
     }
 
+    fn app_requests(&mut self, out: &mut Vec<rail_app::AppRequest>) {
+        out.append(&mut self.app_requests);
+    }
+
     fn configure_input(&mut self, map: &mut InputMap) {
         self.input_map = *map;
     }
@@ -970,11 +1324,39 @@ impl Scene for SceneRunner {
             return;
         }
         if !self.paused {
+            if dt > 0.0 {
+                let fps = 1.0 / dt;
+                let b = &mut self.scripts.bus;
+                b.fps = if b.fps <= 0.0 { fps } else { b.fps + (fps - b.fps) * 0.1 };
+            }
             self.step_ui();
-            self.step_scripts(dt, Some(input));
+            // Game.set_paused(true): scripts get paused_update (real time),
+            // the world stands still. Game.set_time_scale(): game time.
+            let game_dt = dt * self.scripts.bus.time_scale;
+            if self.scripts.bus.game_paused {
+                self.step_scripts(dt, Some(input));
+                if std::mem::take(&mut self.scripts.bus.locale_changed) {
+                    self.translate_texts();
+                }
+                self.step_audio();
+                return;
+            }
+            self.step_scripts(game_dt, Some(input));
+            if std::mem::take(&mut self.scripts.bus.locale_changed) {
+                self.translate_texts();
+            }
+            let dt = game_dt;
+            self.clock += dt;
+            rail_script::v2::api::step_timers(&self.tree, &mut self.scripts.bus, dt);
+            rail_scene::update_path_follows(&mut self.tree);
             self.step_animations(dt);
             self.step_sprite_anims(dt);
             self.physics.update(dt, &mut self.tree);
+            for r in &mut self.ragdolls {
+                r.damp(&mut self.physics.world, dt);
+            }
+            self.follow_ragdolls();
+            self.fill_bone_poses();
             self.share_mesh_colliders();
             self.step_particles(dt);
             self.scripts.bus.view2d.follow(&self.tree, dt);
@@ -997,6 +1379,9 @@ impl Scene for SceneRunner {
 
     fn render_ui(&mut self, eng: &mut Engine) {
         self.view_size = Vec2::new(eng.out_w as f32, eng.out_h as f32);
+        if !self.scripts.bus.fullscreen {
+            self.scripts.bus.window_size = (eng.out_w as u32, eng.out_h as u32);
+        }
         let (w, h) = (eng.out_w, eng.out_h);
         // Drawn by the GPU when it shows frames itself, else into the layer.
         match eng.gpu_2d() {
@@ -1041,6 +1426,28 @@ impl Scene for SceneRunner {
 /// Entry point for projects: load `project_file`, register plugins with
 /// `setup`, run with the usual command-line options (`--headless`,
 /// `--frames`, `--tier`, ...).
+/// Makes `spawn_scene()` scenes while scripts run (see `rail_script::Spawner`).
+struct RunSpawner<'r> {
+    base: &'r Path,
+    lib: &'r mut MeshLibrary,
+    meshes: &'r mut MeshStore,
+}
+
+impl rail_script::Spawner for RunSpawner<'_> {
+    fn spawn(&mut self, tree: &mut SceneTree, path: &str, parent: NodeId) -> Result<(Vec<NodeId>, SceneDoc), String> {
+        let rel = path.trim_start_matches("res://");
+        let src = SceneRunner::read_rel(self.base, rel)?;
+        let doc = SceneDoc::parse(&src, &mut self.lib.bind(self.meshes))?;
+        let ids = doc.instantiate(tree, parent).ok_or("the scene is too large")?;
+        tree.update_transforms();
+        Ok((ids, doc))
+    }
+
+    fn read(&mut self, path: &str) -> Result<String, String> {
+        SceneRunner::read_rel(self.base, path)
+    }
+}
+
 pub fn run_project(project_file: &str, setup: impl Fn(&mut ScriptHost) + 'static) {
     let mut cfg = AppConfig::parse(std::env::args().skip(1));
     let project = Project::load(cfg.arg("--project").unwrap_or(project_file)).unwrap_or_else(|e| {
@@ -1058,6 +1465,7 @@ pub fn run_project(project_file: &str, setup: impl Fn(&mut ScriptHost) + 'static
     }
     runner.clear_color = project.clear_color;
     runner.fog = project.fog;
+    runner.light_shadows = project.light_shadows;
     let mut eng = cfg.engine();
     rail_app::launch(&cfg, &mut eng, &mut runner, |_, _| {});
 }
@@ -1127,6 +1535,8 @@ mod tests {
         write_project(&dir, "fn process(dt) { set_pos(pos() + vec3(1, 0, 0) * dt) }");
         let project = Project::load(dir.join("project.rail").to_str().unwrap()).unwrap();
         assert_eq!(project.window, Some((1920, 1080)));
+        assert!(!project.light_shadows, "off unless asked");
+        assert!(Project::parse("Project(main_scene: \"m.rscn\", light_shadows: true)", &dir).unwrap().light_shadows);
         let mut r = SceneRunner::load_with_base(project.dir.join(&project.main_scene), &project.dir, |h| h.register("Grow", || Box::new(Grow))).unwrap();
         let mut eng = Engine::new(QualityTier::Low, Some(0), Some((160, 90)));
         let cfg = AppConfig { headless: true, frames: 60, ..Default::default() };
@@ -1586,6 +1996,269 @@ mod tests {
     }
 
     #[test]
+    fn play_at_leaves_one_shot_copies_where_they_started() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-playat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snd = rail_assets::Sound { rate: 22050, channels: 1, samples: (0..2205).map(|i| (i as f32 * 0.3).sin() * 0.5).collect() };
+        std::fs::write(dir.join("hit.wav"), rail_assets::wav::encode_pcm16(&snd)).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "root", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "cam", kind: Camera(fov: 1.0, near: 0.1, far: 100, current: true)),
+                (name: "hit", kind: AudioSource3D(stream: "hit.wav", unit_size: 2)),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.rail"), "var go := false\nfunc update(delta):\n    if go:\n        $hit.play()\n        $hit.play_at(Vec3(5, 0, 0))\n        $hit.play_at(Vec3(-5, 0, 0))\n        go = false\n").unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        r.update(1.0 / 60.0, &mut act);
+        let root = r.tree.find_path("root").unwrap();
+        r.scripts.set_v2_var(root, "go", rail_script::v2::Val::Bool(true));
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let voices = |r: &SceneRunner| r.audio.mixer.lock().unwrap().voice_count();
+        assert_eq!(voices(&r), 3, "play() and two copies, none stopping another");
+        // The node's own playing list holds only play().
+        assert_eq!(r.audio.playing().len(), 1);
+        // A tenth of a second later they are done and forgotten.
+        let mut out = vec![0.0f32; 48000];
+        r.audio.mixer.lock().unwrap().render(&mut out);
+        r.update(1.0 / 60.0, &mut act);
+        assert_eq!(voices(&r), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_turn_and_scale_bones_and_switch_cameras() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-bonepose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), skinned_gltf()).unwrap();
+        // The tip bone stands 1 m above the root bone.
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", resources: {"hero.gltf": Gltf("hero.gltf")}, nodes: [
+                (name: "root", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "hero", kind: MeshInstance(mesh: "hero.gltf")),
+                (name: "tip", parent: "hero", kind: BoneAttachment(bone: "tip")),
+                (name: "a", kind: Camera(fov: 1.0, near: 0.1, far: 100, current: true)),
+                (name: "b", kind: Camera(fov: 1.0, near: 0.1, far: 100, current: false)),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var cmd := \"\"\nvar fov := 0.0\nfunc update(delta):\n    if cmd == \"turn\":\n        $hero.set_bone_rotation(\"root\", Vec3(0, 0, deg_to_rad(90)))\n        $b.fov = 75\n        $b.near = 0.03\n        $b.current = true\n        fov = $b.fov\n    elif cmd == \"back\":\n        $hero.set_bone_rotation(\"root\", Vec3(0, 0, 0))\n        $hero.set_bone_scale(\"tip\", 0.5)\n        $a.make_current()\n    cmd = \"\"\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        let tip = |r: &SceneRunner| r.tree.global(r.tree.find_path("root/hero/tip").unwrap()).unwrap();
+        let cam = |r: &SceneRunner, name: &str| match r.tree.get(r.tree.find_path(&format!("root/{name}")).unwrap()).unwrap().kind {
+            NodeKind::Camera { fov, near, current, .. } => (fov, near, current),
+            _ => unreachable!(),
+        };
+        r.update(1.0 / 60.0, &mut act);
+        let up = tip(&r).transform_point(Vec3::ZERO);
+        assert!((up - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3, "{up:?}");
+        let root = r.tree.find_path("root").unwrap();
+        r.scripts.set_v2_var(root, "cmd", rail_script::v2::Val::str("turn"));
+        r.update(1.0 / 60.0, &mut act);
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        // Turned 90° about z: the tip lies over to -x, frame after frame
+        // (the turn is added to the pose once per frame, not piled up).
+        let p = tip(&r).transform_point(Vec3::ZERO);
+        assert!((p - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-3, "{p:?}");
+        let (fov, near, cur) = cam(&r, "b");
+        assert!((fov.to_degrees() - 75.0).abs() < 1e-3 && (near - 0.03).abs() < 1e-6 && cur);
+        assert!(!cam(&r, "a").2, "only one camera is current");
+        assert!(matches!(r.scripts.v2_var(root, "fov"), Some(rail_script::v2::Val::Float(f)) if (f - 75.0).abs() < 1e-3), "fov reads back in degrees");
+        r.scripts.set_v2_var(root, "cmd", rail_script::v2::Val::str("back"));
+        r.update(1.0 / 60.0, &mut act);
+        r.update(1.0 / 60.0, &mut act);
+        let p = tip(&r);
+        assert!((p.transform_point(Vec3::ZERO) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3, "back up");
+        assert!((p.transform_vector(Vec3::X).length() - 0.5).abs() < 1e-3, "the tip at half size");
+        assert!(cam(&r, "a").2 && !cam(&r, "b").2);
+    }
+
+    #[test]
+    fn plugins_read_watched_bone_poses_and_scale_bones_by_index() {
+        use rail_script::v2::api::Request;
+        let dir = std::env::temp_dir().join(format!("rail-runtime-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), skinned_gltf()).unwrap();
+        // Two models (one watched), 2 m up, a floor, a ragdoll on the first.
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", resources: {"hero.gltf": Gltf("hero.gltf")}, nodes: [
+                (name: "root", kind: Node3D),
+                (name: "floor", kind: StaticBody),
+                (name: "shape", parent: "floor", kind: CollisionShape(shape: Box(half: (10, 0.5, 10))), pos: (0, -0.5, 0)),
+                (name: "hero", kind: MeshInstance(mesh: "hero.gltf"), pos: (0, 2, 0)),
+                (name: "rag", parent: "hero", kind: Ragdoll3D(mass: 10)),
+                (name: "tip", parent: "hero", kind: BoneAttachment(bone: "tip")),
+                (name: "other", kind: MeshInstance(mesh: "hero.gltf"), pos: (3, 0, 0)),
+            ])"#,
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        let hero = r.tree.find_path("root/hero").unwrap();
+        let other = r.tree.find_path("root/other").unwrap();
+        let tip_node = r.tree.find_path("root/hero/tip").unwrap();
+        assert!(r.scripts.bus.bone_pose(hero).is_none(), "not watched: nothing");
+        r.scripts.bus.bones.watch(hero);
+        r.update(1.0 / 60.0, &mut act);
+        let tip = r.scripts.bus.bones.index(hero, "tip").expect("names are in") as usize;
+        let pose = r.scripts.bus.bone_pose(hero).expect("watched: a pose");
+        assert_eq!(pose.len(), 2);
+        let at = pose[tip].transform_point(Vec3::ZERO);
+        assert!((at - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-3, "world space: {at:?}");
+        assert!(r.scripts.bus.bone_pose(other).is_none(), "the other model costs nothing");
+        // By index: the same as by name.
+        r.scripts.bus.requests.push(Request::BoneScaleIndex(hero, tip as u16, Vec3::splat(0.5)));
+        r.update(1.0 / 60.0, &mut act);
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let pose = r.scripts.bus.bone_pose(hero).unwrap();
+        assert!((pose[tip].transform_vector(Vec3::X).length() - 0.5).abs() < 1e-3, "half size");
+        r.scripts.bus.requests.push(Request::BoneScaleIndex(hero, 9, Vec3::ONE));
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.as_deref().is_some_and(|e| e.contains("no bone 9")), "{:?}", r.last_error);
+        r.last_error = None;
+        // A ragdoll: the pose follows the falling bones.
+        let rag = r.tree.find_path("root/hero/rag").unwrap();
+        r.scripts.bus.requests.push(Request::Ragdoll(rag, true));
+        for _ in 0..90 {
+            r.update(1.0 / 60.0, &mut act);
+        }
+        let pose = r.scripts.bus.bone_pose(hero).unwrap();
+        let fell = pose[tip].transform_point(Vec3::ZERO);
+        assert!(fell.y < 2.5, "the tip fell: {fell:?}");
+        let attached = r.tree.global(tip_node).unwrap().transform_point(Vec3::ZERO);
+        assert!((fell - attached).length() < 1e-3, "{fell:?} {attached:?}");
+        r.scripts.bus.bones.unwatch(hero);
+        assert!(r.scripts.bus.bone_pose(hero).is_none());
+    }
+
+    #[test]
+    fn a_bone_part_splits_off_as_a_falling_body() {
+        use rail_script::v2::api::Request;
+        let dir = std::env::temp_dir().join(format!("rail-runtime-detach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), skinned_gltf()).unwrap();
+        // The model's one triangle: a corner on the root bone, two on the tip.
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", resources: {"hero.gltf": Gltf("hero.gltf")}, nodes: [
+                (name: "root", kind: Node3D),
+                (name: "hero", kind: MeshInstance(mesh: "hero.gltf"), pos: (0, 5, 0)),
+                (name: "tip", parent: "hero", kind: BoneAttachment(bone: "tip")),
+            ])"#,
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        let hero = r.tree.find_path("root/hero").unwrap();
+        r.update(1.0 / 60.0, &mut act);
+        let before = r.tree.len();
+        // The tip moves no whole triangle: nothing to split off.
+        r.scripts.bus.requests.push(Request::DetachBonePart { mesh: hero, bone: 1, impulse: Vec3::ZERO, mass: 2.0, layer: 1, mask: 1 });
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.take().is_some_and(|e| e.contains("no part")));
+        assert_eq!(r.tree.len(), before);
+        // The root moves all of it: it splits off, pushed sideways, and falls.
+        r.scripts.bus.requests.push(Request::DetachBonePart { mesh: hero, bone: 0, impulse: Vec3::new(4.0, 0.0, 0.0), mass: 2.0, layer: 1, mask: 1 });
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        assert_eq!(r.scripts.bus.detached.len(), 1);
+        let (model, bone, body) = r.scripts.bus.detached[0];
+        assert_eq!((model, bone), (hero, 0));
+        assert_eq!(r.tree.len(), before + 3, "a body, its box and its mesh");
+        assert!(matches!(r.tree.get(body).unwrap().kind, NodeKind::RigidBody { body: b } if b.mass == 2.0));
+        let shape = r.tree.find_path("root/hero_part0/Shape").expect("the box");
+        assert!(matches!(r.tree.get(shape).unwrap().kind, NodeKind::CollisionShape { shape: rail_scene::Shape::Box { half }, .. } if half.y > 0.9));
+        let mesh = r.tree.find_path("root/hero_part0/Mesh").unwrap();
+        let NodeKind::MeshInstance { mesh: h, .. } = r.tree.get(mesh).unwrap().kind else { panic!() };
+        assert_eq!(r.meshes.get(h).unwrap().indices.len(), 3);
+        // Where the triangle was: its box middle at (0.5, 6, 0) in the world.
+        let at = r.tree.global(body).unwrap().transform_point(Vec3::ZERO);
+        assert!((at - Vec3::new(0.5, 6.0, 0.0)).length() < 0.1, "{at:?}");
+        // The model hides it: the tip bone shrinks to nothing.
+        let tip = r.tree.global(r.tree.find_path("root/hero/tip").unwrap()).unwrap();
+        assert!(tip.transform_vector(Vec3::X).length() < 1e-3);
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.scripts.bus.detached.is_empty(), "listed for one frame");
+        for _ in 0..30 {
+            r.update(1.0 / 60.0, &mut act);
+        }
+        let now = r.tree.global(body).unwrap().transform_point(Vec3::ZERO);
+        assert!(now.y < at.y - 0.5 && now.x > at.x + 0.5, "it fell and flew: {now:?}");
+    }
+
+    #[test]
+    fn a_ragdoll_falls_and_gives_the_bones_back() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-ragdoll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hero.gltf"), skinned_gltf()).unwrap();
+        // The model stands 2 m up, leaning 30°; its tip bone 1 m above its root.
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", resources: {"hero.gltf": Gltf("hero.gltf")}, nodes: [
+                (name: "root", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "floor", kind: StaticBody),
+                (name: "shape", parent: "floor", kind: CollisionShape(shape: Box(half: (10, 0.5, 10))), pos: (0, -0.5, 0)),
+                (name: "hero", kind: MeshInstance(mesh: "hero.gltf"), pos: (0, 2, 0), rot: (0, 0, 0.2588, 0.9659)),
+                (name: "rag", parent: "hero", kind: Ragdoll3D(mass: 10)),
+                (name: "tip", parent: "hero", kind: BoneAttachment(bone: "tip")),
+                (name: "loose", kind: Ragdoll3D),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var on := false\nvar cmd := \"\"\nfunc ready():\n    $hero/rag.start_simulation()\n    $hero/rag.apply_impulse(Vec3(5, 0, 0))\n    on = $hero/rag.is_simulating()\nfunc update(delta):\n    if cmd == \"stop\":\n        $hero/rag.stop_simulation()\n        on = $hero/rag.is_simulating()\n    elif cmd == \"bad\":\n        $loose.start_simulation()\n    cmd = \"\"\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        let tip_y = |r: &SceneRunner| r.tree.global(r.tree.find_path("root/hero/tip").unwrap()).unwrap().transform_point(Vec3::ZERO).y;
+        let ragdoll_bodies = |r: &SceneRunner| r.physics.world.bodies().filter(|(_, b)| b.layer == ragdoll::RAGDOLL_LAYER).count();
+        for _ in 0..120 {
+            r.update(1.0 / 60.0, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let root = r.tree.find_path("root").unwrap();
+        assert_eq!(format!("{:?}", r.scripts.v2_var(root, "on")), "Some(Bool(true))");
+        assert_eq!(ragdoll_bodies(&r), 2, "a capsule for root, a ball for the tip");
+        // It fell: the tip is down near the floor, not 3 m up, and lies still.
+        let y = tip_y(&r);
+        assert!(y < 0.8 && y > -0.2, "{y}");
+        r.update(1.0 / 60.0, &mut act);
+        assert!((tip_y(&r) - y).abs() < 0.05);
+        // Stopped: the bodies are gone.
+        r.scripts.set_v2_var(root, "cmd", rail_script::v2::Val::str("stop"));
+        r.update(1.0 / 60.0, &mut act);
+        r.update(1.0 / 60.0, &mut act);
+        assert_eq!(ragdoll_bodies(&r), 0);
+        assert_eq!(format!("{:?}", r.scripts.v2_var(root, "on")), "Some(Bool(false))");
+        // Not under a skinned model: a clear error.
+        r.scripts.set_v2_var(root, "cmd", rail_script::v2::Val::str("bad"));
+        r.update(1.0 / 60.0, &mut act);
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.as_deref().is_some_and(|e| e.contains("Ragdoll3D")), "{:?}", r.last_error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_animator_plays_the_clips_of_its_models_file() {
         use rail_scene::NodeKind;
         let dir = std::env::temp_dir().join(format!("rail-runtime-glbclip-{}", std::process::id()));
@@ -1654,6 +2327,43 @@ mod tests {
         let got = rail_render::anim::rotation_of(&g);
         assert!(got.dot(want).abs() > 0.999, "{got:?} vs {want:?}");
         assert!((g.transform_point(Vec3::ZERO) - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-3, "the bot keeps its own bone length");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baked_light_is_loaded_and_drawn_for_static_meshes() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-lightmap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("level.rscn"),
+            r#"Scene(name: "level", resources: {"floor": Cuboid(half: (3, 0.1, 3), color: (0.6, 0.6, 0.6)), "box": Cuboid(half: (0.5, 0.5, 0.5), color: (0.8, 0.3, 0.2))}, nodes: [
+                (name: "Main", kind: Node3D),
+                (name: "Sun", kind: Light(color: (1, 1, 1), intensity: 1, range: 0, shadow: true), rot: (-0.5, 0.3, 0.1, 0.8)),
+                (name: "Floor", kind: MeshInstance(mesh: "floor")),
+                (name: "Box", kind: MeshInstance(mesh: "box"), pos: (0, 0.6, 0)),
+                (name: "Body", kind: RigidBody(), pos: (2, 2, 0)),
+                (name: "Ball", parent: "Body", kind: MeshInstance(mesh: "box")),
+                (name: "LightmapGI", kind: LightmapGI(texel_size: 0.2, bounces: 1, quality: 0)),
+            ])"#,
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("level.rscn"), &dir, |_| {}).unwrap();
+        assert!(r.lightmaps.is_empty(), "not baked yet");
+        assert!(r.scripts.log.iter().any(|l| l.contains("not baked")), "{:?}", r.scripts.log);
+        // Bake as the editor does, then load again.
+        let meshes = rail_scene::lightmap::bake_meshes(&r.tree, r.tree.root(), &r.meshes, Some(r.lib.materials()), &|_| true);
+        assert_eq!(meshes.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), vec!["Main/Floor", "Main/Box"], "the body's mesh moves: not baked");
+        let light = rail_scene::lightmap::scene_light(&r.tree, r.lib.texture_store());
+        let b = rail_scene::lightmap::bake(&meshes, r.lib.texture_store(), &light, rail_scene::lightmap::LightmapSettings { texel: 0.2, bounces: 1, quality: 0 }, &Default::default()).unwrap();
+        rail_scene::lightmap::save(&rail_scene::lightmap::lightmap_dir(&dir.join("level.rscn")), &b).unwrap();
+        r.reload().unwrap();
+        assert_eq!(r.lightmaps.len(), 2);
+        let mut eng = Engine::new(QualityTier::Low, Some(0), Some((160, 90)));
+        r.render_into(&mut eng);
+        let baked = r.list.cmds().iter().filter(|c| matches!(c, rail_render::DrawCmd::Mesh { shading: rail_render::Shading::Baked, surface, .. } if surface.texture.is_some())).count();
+        assert_eq!(baked, 2, "floor and box drawn with their lightmap");
+        assert!(r.list.cmds().iter().any(|c| matches!(c, rail_render::DrawCmd::Mesh { shading: rail_render::Shading::Flat, surface, .. } if surface.ambient.is_some())), "the moving one lit by the light probes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2532,6 +3242,319 @@ mod navigation_tests {
         let p = r.tree.global(bot).unwrap().transform_point(Vec3::ZERO);
         assert!((p.x - 4.0).abs() < 0.6 && (p.z + 3.0).abs() < 0.6, "{p:?}");
         assert!(far > -0.5, "it went around an end of the wall: {far}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_call_each_other_and_spawned_scenes_come_back() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-calls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "game", kind: Node3D, data: Script(file: "game.rail")),
+                (name: "target", kind: Node3D, data: Script(file: "target.rail")),
+                (name: "ui", kind: Node, data: Script(file: "ui.rail")),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("bullet.rscn"), r#"Scene(name: "bullet", nodes: [(name: "bullet", kind: Node3D, data: Script(file: "bullet.rail"))])"#).unwrap();
+        std::fs::write(
+            dir.join("target.rail"),
+            "var health := 10\nvar hits := 0\nfunc take_damage(n: int) -> int:\n    health -= n\n    hits += 1\n    get_node(\"../ui\").score += n\n    return health\nfunc poke_back():\n    return get_node(\"..\").frames\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ui.rail"), "var score := 0\nvar label := \"\"\nfunc show(t):\n    label = t\n").unwrap();
+        std::fs::write(dir.join("bullet.rail"), "var speed := 1.0\nvar readied := false\nfunc ready():\n    readied = true\nfunc setup(s):\n    speed = s\nfunc update(delta):\n    position.x += speed * delta\n").unwrap();
+        std::fs::write(
+            dir.join("game.rail"),
+            "var frames := 0\nvar left := -1\nvar shot = null\nvar errors := 0\nfunc update(delta):\n    frames += 1\n    if frames == 1:\n        left = $target.take_damage(3)\n        $target.health -= 1\n        $ui.call(\"show\", \"hi\")\n        shot = spawn_scene(\"res://bullet.rscn\")\n        shot.position = Vec3(5, 0, 0)\n        shot.setup(60.0)\n        self.note()\nfunc note():\n    print(\"has take_damage: \", $target.has_method(\"take_damage\"), \" \", $target.has_method(\"fly\"))\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let node = |r: &SceneRunner, name: &str| r.tree.iter().find(|(_, n)| n.name.as_str() == name).map(|(id, _)| id).unwrap();
+        let (game, target, ui) = (node(&r, "game"), node(&r, "target"), node(&r, "ui"));
+        assert_eq!(format!("{:?}", r.scripts.v2_var(game, "left")), format!("{:?}", Some(rail_script::v2::Val::Int(7))));
+        assert_eq!(format!("{:?}", r.scripts.v2_var(target, "health")), format!("{:?}", Some(rail_script::v2::Val::Int(6))));
+        assert_eq!(format!("{:?}", r.scripts.v2_var(ui, "score")), format!("{:?}", Some(rail_script::v2::Val::Int(3))));
+        assert_eq!(format!("{:?}", r.scripts.v2_var(ui, "label")), format!("{:?}", Some(rail_script::v2::Val::str("hi"))));
+        assert!(r.scripts.log.iter().any(|l| l.contains("has take_damage: true false")), "{:?}", r.scripts.log);
+        // The bullet was made at once: placed, set up, readied and moved
+        // in the same frame.
+        let bullet = node(&r, "bullet");
+        assert_eq!(format!("{:?}", r.scripts.v2_var(bullet, "readied")), format!("{:?}", Some(rail_script::v2::Val::Bool(true))));
+        assert_eq!(format!("{:?}", r.scripts.v2_var(bullet, "speed")), format!("{:?}", Some(rail_script::v2::Val::Float(60.0))));
+        let x = r.tree.local(bullet).unwrap().pos.x;
+        assert!((x - 6.0).abs() < 1e-4, "{x}");
+        // A call back into a script that is running works (it reads the
+        // running script's own variables).
+        std::fs::write(dir.join("game.rail"), "var frames := 0\nvar back := -1\nfunc update(delta):\n    frames += 1\n    if frames == 1:\n        back = $target.poke_back()\n").unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        r.update(1.0 / 60.0, &mut act);
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let game = node(&r, "game");
+        assert_eq!(format!("{:?}", r.scripts.v2_var(game, "back")), "Some(Int(1))");
+        // Typos get a suggestion.
+        std::fs::write(dir.join("game.rail"), "func ready():\n    $target.take_damge(1)\n").unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        r.update(1.0 / 60.0, &mut act);
+        let e = r.last_error.clone().unwrap_or_default();
+        assert!(e.contains("has no function 'take_damge'") && e.contains("take_damage"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_pause_slow_down_and_quit_the_game() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-pause-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rscn"), r#"Scene(name: "main", nodes: [(name: "main", kind: Node3D, data: Script(file: "main.rail"))])"#).unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var t := 0.0\nvar paused_frames := 0\nvar frames := 0\nfunc update(delta):\n    frames += 1\n    t += delta\n    if frames == 10:\n        Game.set_time_scale(0.5)\n    if frames == 20:\n        Game.set_paused(true)\nfunc paused_update(delta):\n    paused_frames += 1\n    if paused_frames == 5:\n        Game.set_paused(false)\n        Display.set_fullscreen(true)\n        Game.quit()\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        for _ in 0..30 {
+            r.update(0.1, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let n = r.tree.iter().find(|(_, x)| x.name.as_str() == "main").map(|(id, _)| id).unwrap();
+        let mut f = |name: &str| format!("{:?}", r.scripts.v2_var(n, name));
+        // 10 frames at 0.1 s, then half speed; 5 frames paused.
+        assert_eq!(f("paused_frames"), "Some(Int(5))");
+        assert_eq!(f("frames"), "Some(Int(25))");
+        let t: f64 = f("t").trim_start_matches("Some(Float(").trim_end_matches("))").parse().unwrap();
+        assert!((t - (1.0 + 15.0 * 0.05)).abs() < 1e-6, "{t}");
+        let mut reqs = Vec::new();
+        r.app_requests(&mut reqs);
+        assert_eq!(reqs, vec![rail_app::AppRequest::Window(rail_app::WindowRequest::Fullscreen(true)), rail_app::AppRequest::Quit]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_follow_moves_along_its_path_from_scripts() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "route", kind: Path3D, text: "0 0 0\n10 0 0"),
+                (name: "cart", parent: "route", kind: PathFollow3D(looping: false)),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var len := 0.0\nvar ratio := 0.0\nvar count := 0\nvar mid := Vec3(0, 0, 0)\nfunc ready():\n    len = $route.get_path_length()\n    $route.add_point(Vec3(10, 0, 10))\n    count = $route.get_point_count()\n    $route.clear_points()\n    $route.add_point(Vec3(0, 0, 0))\n    $route.add_point(Vec3(10, 0, 0))\n    mid = $route.sample_path(5.0)\nfunc update(delta):\n    $route/cart.progress += 2.0 * delta\n    ratio = $route/cart.progress_ratio\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        for _ in 0..20 {
+            r.update(0.1, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let id = |r: &SceneRunner, name: &str| r.tree.iter().find(|(_, x)| x.name.as_str() == name).map(|(id, _)| id).unwrap();
+        let (main, cart) = (id(&r, "main"), id(&r, "cart"));
+        let mut f = |name: &str| format!("{:?}", r.scripts.v2_var(main, name));
+        assert_eq!(f("len"), "Some(Float(10.0))");
+        assert_eq!(f("count"), "Some(Int(3))");
+        assert_eq!(f("mid"), format!("{:?}", Some(rail_script::v2::Val::Vec3(Vec3::new(5.0, 0.0, 0.0)))));
+        let Some(rail_script::v2::Val::Float(ratio)) = r.scripts.v2_var(main, "ratio") else { panic!() };
+        assert!((ratio - 0.4).abs() < 1e-4, "4 m of 10: {ratio}");
+        r.tree.update_transforms();
+        let p = r.tree.global(cart).unwrap().transform_point(Vec3::ZERO);
+        assert!((p - Vec3::new(4.0, 0.0, 0.0)).length() < 0.25, "{p:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_can_call_back_into_the_script_that_called_them() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-reenter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D, data: Script(file: "a.rail")),
+                (name: "b", kind: Node3D, data: Script(file: "b.rail")),
+                (name: "c", kind: Node3D, data: Script(file: "c.rail")),
+            ])"#,
+        )
+        .unwrap();
+        // A asks B; B asks A back (its counter, which A just raised) and
+        // raises it again; A sees both.
+        std::fs::write(
+            dir.join("a.rail"),
+            "var count := 0\nvar got := 0\nvar after := 0\nvar deep := \"\"\nfunc ready():\n    count = 1\n    got = $b.ask()\n    after = count\nfunc bump() -> int:\n    count += 10\n    return count\nfunc ping(n):\n    return $b.pong(n + 1)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.rail"), "func ask():\n    return get_node(\"..\").bump() + 100\nfunc pong(n):\n    return get_node(\"..\").ping(n + 1)\n").unwrap();
+        std::fs::write(dir.join("c.rail"), "var go := false\nfunc update(delta):\n    if go:\n        go = false\n        get_node(\"..\").ping(0)\n").unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        r.update(0.1, &mut act);
+        let id = |r: &SceneRunner, name: &str| r.tree.iter().find(|(_, x)| x.name.as_str() == name).map(|(id, _)| id).unwrap();
+        let main = id(&r, "main");
+        let mut f = |name: &str| format!("{:?}", r.scripts.v2_var(main, name));
+        assert_eq!(f("got"), "Some(Int(111))", "B got 11 back from A: {:?} {:?} {:?}", r.scripts.errors, r.scripts.log, r.last_error);
+        assert_eq!(f("count"), "Some(Int(11))");
+        assert_eq!(f("after"), "Some(Int(11))", "A sees what the call back changed");
+        // Back and forth for ever (c starts it): stopped at the depth
+        // limit with an error, not a crash.
+        let c = id(&r, "c");
+        r.scripts.set_v2_var(c, "go", rail_script::v2::Val::Bool(true));
+        r.update(0.1, &mut act);
+        let msg = format!("{:?} {:?} {:?}", r.scripts.errors, r.scripts.log, r.last_error);
+        assert!(msg.contains("levels deep"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_leave_esc_to_the_game_unless_they_say_so() {
+        let dir = Path::new(".");
+        let p = Project::parse("Project(name: \"g\", main_scene: \"main.rscn\")", dir).unwrap();
+        assert!(!p.esc_quits, "Esc is the game's own by default");
+        let p = Project::parse("Project(name: \"g\", main_scene: \"main.rscn\", esc_quits: true)", dir).unwrap();
+        assert!(p.esc_quits);
+        assert!(AppConfig::default().esc_quits, "the engine's samples still quit on Esc");
+    }
+
+    #[test]
+    fn translated_texts_follow_the_chosen_language() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-i18n-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("translations")).unwrap();
+        std::fs::write(dir.join("translations/ui.csv"), "key,en,tr\nMENU_PLAY,Play,Oyna\nHELLO,Hello,Merhaba\n").unwrap();
+        std::fs::write(dir.join("project.rail"), "Project(name: \"t\", main_scene: \"main.rscn\", locale: \"tr\")").unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "play", kind: Button, text: "MENU_PLAY"),
+                (name: "plain", kind: Label, text: "not a key"),
+                (name: "sign", kind: Label3D, text: "HELLO"),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var first := \"\"\nvar after := \"\"\nvar loc := \"\"\nvar frames := 0\nfunc ready():\n    first = tr(\"HELLO\")\nfunc update(delta):\n    frames += 1\n    if frames == 2:\n        Game.set_locale(\"en\")\n        after = tr(\"HELLO\")\n        loc = Game.get_locale()\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let id = |r: &SceneRunner, name: &str| r.tree.iter().find(|(_, x)| x.name.as_str() == name).map(|(id, _)| id).unwrap();
+        let (main, play, plain, sign) = (id(&r, "main"), id(&r, "play"), id(&r, "plain"), id(&r, "sign"));
+        assert_eq!((r.tree.text(play), r.tree.text(plain), r.tree.text(sign)), ("Oyna", "not a key", "Merhaba"));
+        let mut act = ActionState::default();
+        for _ in 0..3 {
+            r.update(0.1, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let mut f = |name: &str| format!("{:?}", r.scripts.v2_var(main, name));
+        assert_eq!(f("first"), "Some(Str(\"Merhaba\"))");
+        assert_eq!(f("after"), "Some(Str(\"Hello\"))");
+        assert_eq!(f("loc"), "Some(Str(\"en\"))");
+        assert_eq!((r.tree.text(play), r.tree.text(sign)), ("Play", "Hello"), "shown again in English");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprite_and_label_cards_go_into_the_draw_list() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-cards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D),
+                (name: "sign", kind: Label3D(billboard: true), text: "Hi 5", pos: (0, 2, 0)),
+                (name: "tree", kind: Sprite3D(pixel_size: 0.02, billboard: false)),
+                (name: "hidden", kind: Label3D, text: "no", visible: false),
+            ])"#,
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let view = Mat4::look_at_rh(Vec3::new(4.0, 2.0, 4.0), Vec3::ZERO, Vec3::Y);
+        r.list.clear();
+        r.collect_cards(&view);
+        // "Hi 5": three letters with a shape (the space has none), the
+        // Sprite3D without a texture draws nothing, the hidden label neither.
+        assert_eq!(r.list.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timers_tweens_and_direction_helpers() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-timers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D, data: Script(file: "main.rail")),
+                (name: "tick", kind: Timer(wait_time: 0.5, autostart: true)),
+                (name: "once", kind: Timer(wait_time: 0.25, one_shot: true)),
+                (name: "box", kind: Node3D, rot: (0, 0.7071068, 0, 0.7071068)),
+            ])"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.rail"),
+            "var ticks := 0\nvar onces := 0\nvar fwd := Vec3(0, 0, 0)\nvar done := \"\"\nvar mt := 0.0\nvar la := 0.0\nvar rot := Vec3(0, 0, 0)\nfunc ready():\n    $tick.connect(\"timeout\", self, \"_tick\")\n    $once.connect(\"timeout\", self, \"_once\")\n    $box.connect(\"tween_finished\", self, \"_done\")\n    $once.start()\n    tween_property($box, \"position\", Vec3(10, 0, 0), 1.0)\n    fwd = $box.get_forward()\n    rot = $box.global_rotation\n    mt = move_toward(0.0, 10.0, 3.0)\n    la = lerp_angle(3.0, -3.0, 0.5)\nfunc _tick():\n    ticks += 1\nfunc _once():\n    onces += 1\nfunc _done(p):\n    done = p\n",
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        for _ in 0..25 {
+            r.update(0.1, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let id = |r: &SceneRunner, name: &str| r.tree.iter().find(|(_, x)| x.name.as_str() == name).map(|(id, _)| id).unwrap();
+        let (main, bx) = (id(&r, "main"), id(&r, "box"));
+        let mut f = |name: &str| format!("{:?}", r.scripts.v2_var(main, name));
+        assert_eq!(f("ticks"), "Some(Int(4))", "every 0.5 s for 2.5 s (the last one comes next frame)");
+        assert_eq!(f("onces"), "Some(Int(1))");
+        assert_eq!(f("done"), "Some(Str(\"position\"))");
+        assert_eq!(f("mt"), "Some(Float(3.0))");
+        let la: String = f("la");
+        assert!(la.contains("3.14") || la.contains("-3.14"), "the short way round: {la}");
+        let fwd = f("fwd");
+        assert!(fwd.contains("-1.0") || fwd.contains("-0.99"), "turned 90° left, it faces -X: {fwd}");
+        let p = r.tree.local(bx).unwrap().pos;
+        assert!((p.x - 10.0).abs() < 1e-4, "{p:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hinge_joints_in_scenes_hold_a_swinging_door() {
+        let dir = std::env::temp_dir().join(format!("rail-runtime-hinge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rscn"),
+            r#"Scene(name: "main", nodes: [
+                (name: "main", kind: Node3D),
+                (name: "door", kind: RigidBody(), pos: (0.5, 1, 0), data: Script(source: "func ready():\n    apply_impulse(Vec3(0, 0, -2))\n")),
+                (name: "shape", parent: "door", kind: CollisionShape(shape: Box(half: (0.5, 1, 0.05)))),
+                (name: "hinge", parent: "door", kind: Joint(joint: Hinge), pos: (-0.5, 0, 0), rot: (-0.7071068, 0, 0, 0.7071068)),
+            ])"#,
+        )
+        .unwrap();
+        let mut r = SceneRunner::load_with_base(dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut act = ActionState::default();
+        for _ in 0..90 {
+            r.update(1.0 / 60.0, &mut act);
+        }
+        assert!(r.last_error.is_none(), "{:?}", r.last_error);
+        let door = r.tree.iter().find(|(_, x)| x.name.as_str() == "door").map(|(id, _)| id).unwrap();
+        let g = r.tree.global(door).unwrap();
+        let edge = g.transform_point(Vec3::new(-0.5, 0.0, 0.0));
+        assert!((edge - Vec3::new(0.0, 1.0, 0.0)).length() < 0.06, "held at the hinge: {edge:?}");
+        let up = g.transform_vector(Vec3::Y);
+        assert!(up.y > 0.98, "not falling over: {up:?}");
+        let side = g.transform_vector(Vec3::X);
+        assert!(side.z.abs() > 0.2, "it swung: {side:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,6 +30,9 @@ pub enum Dialog {
     ProjectSettings { info: rail_editor_model::project::ProjectInfo, scenes: Vec<String> },
     Export(crate::export_dialog::ExportState),
     Texture(crate::texture_dialog::TextureState),
+    /// A model's import settings (`<model>.import`): (project-relative path, settings).
+    ModelImport { rel: String, settings: rail_assets::model_import::ModelImport },
+    SoundImport { rel: String, settings: rail_audio::SoundImport },
 }
 
 impl Dialog {
@@ -90,6 +93,120 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
         }
         Dialog::Texture(st) => {
             if !crate::texture_dialog::show(app, ctx, st) || esc {
+                keep = false;
+            }
+        }
+        Dialog::ModelImport { rel, settings } => {
+            use rail_assets::model_import::UpAxis;
+            let mut apply = false;
+            window(format!("{}  Import Settings: {rel}", icons::SETTINGS)).show(ctx, |ui| {
+                ui.label(egui::RichText::new("How the model is read. The file itself is not changed; the settings go next to it (.import).").color(theme::text_dim()));
+                ui.add_space(6.0);
+                egui::Grid::new("model_import").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Scale").on_hover_text("Multiplies the whole model. Made in centimeters: 0.01. Too small: 100.");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut settings.scale).speed(0.001).range(0.0001..=10000.0).max_decimals(4));
+                        for (label, v) in [("cm → m", 0.01), ("1", 1.0), ("× 100", 100.0)] {
+                            if ui.small_button(label).clicked() {
+                                settings.scale = v;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Up axis").on_hover_text("Z: the model was made with Z up (3ds Max, some exporters) and lies on its back; it is turned so its up is Rail's +Y.");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut settings.up, UpAxis::Y, "Y (glTF, Blender export)");
+                        ui.radio_value(&mut settings.up, UpAxis::Z, "Z");
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Skinned models are turned above their skeleton: bones, animations and attachments fit.").small().color(theme::text_dim()));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").on_hover_text("Scale 1, Y up (removes the .import file).").clicked() {
+                        *settings = Default::default();
+                    }
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if apply {
+                let abs = app.scene.base.join(&*rel).to_string_lossy().into_owned();
+                match settings.write(&abs) {
+                    Ok(()) => {
+                        app.log(format!("Import settings of {rel} saved; scenes using it show it now."));
+                        let msgs = app.scene.reload_model_file(&abs);
+                        for m in msgs {
+                            app.log(m);
+                        }
+                        app.refresh_files();
+                        keep = false;
+                    }
+                    Err(e) => app.log(format!("ERROR: {e}")),
+                }
+            }
+            if esc {
+                keep = false;
+            }
+        }
+        Dialog::SoundImport { rel, settings } => {
+            let mut apply = false;
+            window(format!("{}  Import Settings: {rel}", icons::SETTINGS)).show(ctx, |ui| {
+                ui.label(egui::RichText::new("How the sound is read. The file itself is not changed; the settings go next to it (.import).").color(theme::text_dim()));
+                ui.add_space(6.0);
+                egui::Grid::new("sound_import").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Volume").on_hover_text("Louder or quieter, in decibels (+6 dB: about twice as loud; -6 dB: half).");
+                    ui.add(egui::DragValue::new(&mut settings.gain_db).speed(0.1).range(-60.0..=24.0).suffix(" dB").max_decimals(1));
+                    ui.end_row();
+                    ui.label("Normalize").on_hover_text("Make it as loud as it can be first (its loudest moment at full volume); Volume is applied after.");
+                    ui.checkbox(&mut settings.normalize, "");
+                    ui.end_row();
+                    ui.label("Trim Silence").on_hover_text("Cut the silence at the start and the end (sounds start at once).");
+                    ui.checkbox(&mut settings.trim, "");
+                    ui.end_row();
+                    ui.label("Mono").on_hover_text("Mix the channels into one: half the memory. 3D sounds are placed by the engine anyway.");
+                    ui.checkbox(&mut settings.mono, "");
+                    ui.end_row();
+                    ui.label("Max Rate").on_hover_text("Highest sample rate kept; higher is converted down (less memory, a little less treble). Off: as it is.");
+                    ui.horizontal(|ui| {
+                        for (label, v) in [("Off", 0u32), ("44100", 44_100), ("22050", 22_050), ("11025", 11_025)] {
+                            ui.selectable_value(&mut settings.max_rate, v, label);
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("An Ogg file with settings is read whole when the scene loads instead of streamed.").small().color(theme::text_dim()));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").on_hover_text("As the file is (removes the .import file).").clicked() {
+                        *settings = Default::default();
+                    }
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if apply {
+                let p = app.scene.base.join(rail_scene::library::sound_import_path(rel));
+                match rail_scene::library::write_sound_import(&p, settings) {
+                    Ok(()) => {
+                        app.log(format!("Import settings of {rel} saved; the game and previews use them now."));
+                        app.refresh_files();
+                        keep = false;
+                    }
+                    Err(e) => app.log(format!("ERROR: {e}")),
+                }
+            }
+            if esc {
                 keep = false;
             }
         }
@@ -344,6 +461,22 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.end_row();
                     ui.label("VSync").on_hover_text("When the game is drawn on the GPU: wait for the screen's refresh. No tearing and no frames the screen cannot show (a cooler, quieter GPU). Off: as many frames as the computer makes.");
                     ui.checkbox(&mut info.vsync, "Wait for the screen's refresh").on_hover_text("Also: rail-run --vsync on|off");
+                    ui.end_row();
+                    ui.label("Esc").on_hover_text("Off (default): Esc is the game's own (Input Map action \"pause\", e.g. a pause menu); the game ends when its window is closed or a script calls Game.quit(). On: Esc ends the game at once.");
+                    ui.checkbox(&mut info.esc_quits, "Esc ends the game");
+                    ui.end_row();
+                    ui.label("Light shadows").on_hover_text("Software renderer only (the GPU always draws them): omni and spot lights with Shadow on cast shadows. The nearest 2 lights; each costs frame time, so it is off by default.");
+                    ui.checkbox(&mut info.light_shadows, "Omni/spot shadows in software");
+                    ui.end_row();
+                    ui.label("Language").on_hover_text("The language the game starts in: a column of the files in translations/ (key,en,tr,...). Empty: the first one. Scripts: Game.set_locale(\"tr\"), tr(\"KEY\").");
+                    let langs = rail_script::i18n::Translations::load(&info.dir).0.langs;
+                    let shown = if info.locale.is_empty() { "(first)".to_string() } else { info.locale.clone() };
+                    egui::ComboBox::from_id_salt("locale").selected_text(shown).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut info.locale, String::new(), "(first)");
+                        for l in langs {
+                            ui.selectable_value(&mut info.locale, l.clone(), l);
+                        }
+                    });
                     ui.end_row();
                     ui.label("Save folder").on_hover_text("Name of the folder where the game's saves go (user:// in scripts). Empty: the project's name. Change it only before release: saves made earlier stay in the old folder.");
                     let hint = rail_script::storage::folder_name(&info.name);

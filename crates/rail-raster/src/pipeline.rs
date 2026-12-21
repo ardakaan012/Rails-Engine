@@ -5,6 +5,7 @@ use crate::framebuffer::{lock_band, Framebuffer};
 pub use rail_render::{Mesh, Shading, VisibilityMask};
 use crate::palette::Palette;
 use crate::raster::raster_band;
+use crate::light_shadow::{CubeShadow, MAX_LIGHT_SHADOWS};
 use crate::shadow::{ShadowMap, ShadowSettings};
 use rail_math::{Mat4, Vec2, Vec3, Vec4};
 use rail_render::{IndexRange, Surface, TextureHandle, TextureStore};
@@ -25,6 +26,8 @@ pub struct ScreenVert {
     pub wz: f32,
     pub u: f32,
     pub v: f32,
+    /// Height fog amount (× 1/w).
+    pub f: f32,
 }
 
 /// `ScreenTri::tex` of an untextured triangle.
@@ -45,16 +48,41 @@ pub struct ScreenTri {
     pub flags: u8,
     /// With `TRI_SHADOW`: its `ShadowTri` in `FrameData::shadow_tris`.
     pub shadow: u32,
+    /// With `TRI_BUMP`: its `BumpTri` in `FrameData::bump_tris`.
+    pub bump: u32,
+    /// Height fog color (0x00RRGGBB, the fog looking at the triangle), or
+    /// `NO_FOG`: no height fog on it.
+    pub hfog: u32,
+}
+
+/// `ScreenTri::hfog` without height fog.
+pub const NO_FOG: u32 = u32::MAX;
+
+/// A normal-mapped triangle (`TRI_BUMP`): the normal map and the light in
+/// the triangle's tangent space. A pixel's color is × (`k0` + `k1` ×
+/// max(normal · `light`, 0)), which is 1 for the flat normal: the cheap
+/// software normal map (no per-pixel lighting otherwise).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BumpTri {
+    pub tex: u32,
+    pub light: [f32; 3],
+    pub k0: f32,
+    pub k1: f32,
 }
 
 /// Shadow-map position and shadow color scale of a shadowed triangle's
 /// corners: (x, y, depth, scale), each × 1/w like the other attributes.
-/// In full shadow a pixel's color is multiplied by the scale (the part of
-/// its light that is not the sun).
+/// In full sun shadow a pixel's color is multiplied by the scale (the part
+/// of its light that is not the sun). Then, per light with a shadow cube
+/// (`FrameData::light_maps`): the corner relative to the light (x, y, z)
+/// and the share of the color that light gives.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShadowTri {
-    pub v: [[f32; 4]; 3],
+    pub v: [[f32; SHADOW_ATTRS]; 3],
 }
+
+/// Attributes per shadowed corner: the sun's 4, then 4 per light cube.
+pub const SHADOW_ATTRS: usize = 4 + 4 * MAX_LIGHT_SHADOWS;
 
 /// Some pixel may be past `fog_start`.
 pub const TRI_FOG: u8 = 1;
@@ -68,6 +96,11 @@ pub const TRI_TEX: u8 = 8;
 pub const TRI_DOOR: u8 = 16;
 /// May be in the sun's shadow: test the shadow map per pixel.
 pub const TRI_SHADOW: u8 = 32;
+/// Lightmapped (`Shading::Baked`): the texture is the lit color, its alpha
+/// the share of the light kept in sun shadow.
+pub const TRI_BAKED: u8 = 64;
+/// Normal-mapped (see `BumpTri`).
+pub const TRI_BUMP: u8 = 128;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScreenPoint {
@@ -92,14 +125,32 @@ pub struct FrameParams {
     pub sky: Option<crate::sky::SkyDraw>,
     /// Applied to every finished pixel (the filmic look; None: as drawn).
     pub tone: Option<ToneCurve>,
+    /// Height fog (per vertex on meshes, per pixel on the sky).
+    pub height_fog: rail_render::HeightFog,
+    /// Wind for swaying materials, and the game time it sways with.
+    pub wind: rail_render::Wind,
+    pub time: f32,
+    /// The camera's position (set by `begin_frame`).
+    pub eye: Vec3,
 }
 
 /// A tone curve for finished 8-bit pixels: the filmic look (`Look::filmic`)
 /// as near as an 8-bit image allows: sRGB → linear → exposure → ACES →
-/// sRGB, per channel.
+/// sRGB, per channel; then the color grading the software renderer does
+/// (`GradeTable`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToneCurve {
     pub lut: [u8; 256],
+    pub grade: Option<GradeTable>,
+}
+
+/// Color grading on finished pixels (`rail_render::ColorGrade`): contrast
+/// and tints as a table per channel, then saturation, then the vignette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradeTable {
+    pub chan: [[u8; 256]; 3],
+    pub saturation: f32,
+    pub vignette: f32,
 }
 
 impl ToneCurve {
@@ -109,15 +160,69 @@ impl ToneCurve {
             let lin = rail_render::srgb_to_linear(i as f32 / 255.0) * exposure * FILMIC_GAIN;
             *v = (rail_render::linear_to_srgb(rail_render::aces(lin)) * 255.0).round().clamp(0.0, 255.0) as u8;
         }
-        ToneCurve { lut }
+        ToneCurve { lut, grade: None }
     }
 
-    /// Map a band's pixels.
-    pub fn apply(&self, px: &mut [u32]) {
+    /// The curve for a look: filmic and/or its color grading (None when
+    /// neither: pixels stay as drawn).
+    pub fn for_look(look: &rail_render::Look) -> Option<ToneCurve> {
+        let g = &look.grade;
+        let graded = g.saturation != 1.0 || g.contrast != 1.0 || g.vignette > 0.0 || (g.tint_strength > 0.0 && (g.shadows != Vec3::ONE || g.midtones != Vec3::ONE || g.highlights != Vec3::ONE));
+        if !look.filmic && !graded {
+            return None;
+        }
+        let mut t = if look.filmic { ToneCurve::filmic(look.exposure) } else { ToneCurve { lut: std::array::from_fn(|i| i as u8), grade: None } };
+        if graded {
+            let chan = std::array::from_fn(|c| std::array::from_fn(|i| (g.apply_channel(i as f32 / 255.0, c) * 255.0).round().clamp(0.0, 255.0) as u8));
+            t.grade = Some(GradeTable { chan, saturation: g.saturation, vignette: g.vignette });
+        }
+        Some(t)
+    }
+
+    #[inline]
+    fn map(&self, c: u32) -> u32 {
         let l = &self.lut;
+        let (r, g, b) = (l[(c >> 16 & 255) as usize], l[(c >> 8 & 255) as usize], l[(c & 255) as usize]);
+        match &self.grade {
+            None => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+            Some(gt) => {
+                let (r, g, b) = (gt.chan[0][r as usize] as f32, gt.chan[1][g as usize] as f32, gt.chan[2][b as usize] as f32);
+                let (r, g, b) = if gt.saturation != 1.0 {
+                    let l = r * 0.2126 + g * 0.7152 + b * 0.0722;
+                    (l + (r - l) * gt.saturation, l + (g - l) * gt.saturation, l + (b - l) * gt.saturation)
+                } else {
+                    (r, g, b)
+                };
+                let q = |v: f32| v.clamp(0.0, 255.0) as u32;
+                q(r) << 16 | q(g) << 8 | q(b)
+            }
+        }
+    }
+
+    /// Map pixels (no vignette).
+    pub fn apply(&self, px: &mut [u32]) {
         for p in px {
-            let c = *p;
-            *p = (l[(c >> 16 & 255) as usize] as u32) << 16 | (l[(c >> 8 & 255) as usize] as u32) << 8 | l[(c & 255) as usize] as u32;
+            *p = self.map(*p);
+        }
+    }
+
+    /// Map the rows of a band (`px`: rows of `w` pixels starting at row
+    /// `y0` of a `width × height` picture), with the vignette.
+    pub fn apply_rows(&self, px: &mut [u32], w: usize, y0: usize, width: usize, height: usize) {
+        let vig = self.grade.map_or(0.0, |g| g.vignette);
+        if vig <= 0.0 {
+            self.apply(px);
+            return;
+        }
+        let aspect = width as f32 / height.max(1) as f32;
+        for (k, row) in px.chunks_mut(w.max(1)).enumerate() {
+            let v = (y0 + k) as f32 / height.max(1) as f32;
+            for (x, p) in row.iter_mut().enumerate() {
+                let c = self.map(*p);
+                let f = rail_render::env::vignette(vig, x as f32 / width.max(1) as f32, v, aspect);
+                let s = |c: u32| ((c & 255) as f32 * f) as u32;
+                *p = s(c >> 16) << 16 | s(c >> 8) << 8 | s(c);
+            }
         }
     }
 }
@@ -141,6 +246,10 @@ impl Default for FrameParams {
             dither: false,
             sky: None,
             tone: None,
+            height_fog: rail_render::HeightFog::OFF,
+            wind: rail_render::Wind::CALM,
+            time: 0.0,
+            eye: Vec3::ZERO,
         }
     }
 }
@@ -155,6 +264,11 @@ pub struct FrameData {
     /// Shadow map of this frame and the shadowed triangles' map positions.
     pub shadow: ShadowMap,
     pub shadow_tris: Vec<ShadowTri>,
+    /// Normal-mapped triangles' light (fixed room: past it, flat).
+    pub bump_tris: Vec<BumpTri>,
+    /// Shadow cubes of the nearest omni/spot lights with Shadow on (with
+    /// `Renderer::light_shadows`). Kept from frame to frame.
+    pub light_maps: [CubeShadow; MAX_LIGHT_SHADOWS],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -190,6 +304,10 @@ struct ClipVert {
     uv: Vec2,
     /// Shadow color scale (see `ShadowTri`); 1 = the sun adds nothing.
     sk: f32,
+    /// Share of the color from each light with a shadow cube.
+    lk: [f32; MAX_LIGHT_SHADOWS],
+    /// Height fog amount.
+    fog: f32,
 }
 
 impl ClipVert {
@@ -201,6 +319,8 @@ impl ClipVert {
             world: a.world.lerp(b.world, t),
             uv: a.uv + (b.uv - a.uv) * t,
             sk: a.sk + (b.sk - a.sk) * t,
+            fog: a.fog + (b.fog - a.fog) * t,
+            lk: std::array::from_fn(|i| a.lk[i] + (b.lk[i] - a.lk[i]) * t),
         }
     }
 }
@@ -228,6 +348,12 @@ pub struct Renderer {
     /// Texture and opacity (0..255) of the mesh being submitted.
     current_tex: u32,
     current_alpha: u8,
+    /// The mesh being submitted is lightmapped (`Shading::Baked`).
+    current_baked: bool,
+    /// The triangle being emitted is normal-mapped.
+    tri_bump: Option<BumpTri>,
+    /// The triangle being emitted: its height fog color (or `NO_FOG`).
+    tri_fog: u32,
     /// Camera position (for highlights), from the view matrix.
     eye: Vec3,
     /// Sun shadows (None: off). Set before `begin_frame`.
@@ -238,6 +364,20 @@ pub struct Renderer {
     pub sky_ambient: Option<(Vec3, Vec3, Vec3)>,
     /// Shadow-map positions of the mesh being submitted.
     shadow_scratch: Vec<Vec3>,
+    /// Omni and spot lights of the frame (set before submitting meshes).
+    pub local_lights: rail_render::LocalLights,
+    /// The ones reaching the mesh being submitted.
+    mesh_lights: rail_render::LocalLights,
+    /// Shadows of omni and spot lights with Shadow on: the nearest
+    /// `MAX_LIGHT_SHADOWS`, each cube redrawn every second frame. Off by
+    /// default (they cost the most of all shadows).
+    pub light_shadows: bool,
+    light_frame: u32,
+    /// Where each cube's light is this frame, and whether it is redrawn.
+    light_slots: [Option<Vec3>; MAX_LIGHT_SHADOWS],
+    light_refresh: [bool; MAX_LIGHT_SHADOWS],
+    /// World positions of the mesh being drawn into the cubes.
+    world_scratch: Vec<Vec3>,
 }
 
 impl Renderer {
@@ -250,6 +390,8 @@ impl Renderer {
                 textures: None,
                 shadow: ShadowMap::default(),
                 shadow_tris: Vec::with_capacity(cfg.max_tris),
+                bump_tris: Vec::with_capacity(cfg.max_tris / 2),
+                light_maps: Default::default(),
             },
             stats: RenderStats::default(),
             light_dir: rail_render::Lighting::DEFAULT.dir,
@@ -266,10 +408,20 @@ impl Renderer {
             textures: None,
             current_tex: NO_TEXTURE,
             current_alpha: 255,
+            tri_bump: None,
+            tri_fog: NO_FOG,
+            current_baked: false,
             eye: Vec3::ZERO,
             shadow: None,
             sky_ambient: None,
             shadow_scratch: Vec::with_capacity(cfg.max_mesh_verts),
+            local_lights: rail_render::LocalLights::default(),
+            mesh_lights: rail_render::LocalLights::default(),
+            light_shadows: false,
+            light_frame: 0,
+            light_slots: [None; MAX_LIGHT_SHADOWS],
+            light_refresh: [false; MAX_LIGHT_SHADOWS],
+            world_scratch: Vec::with_capacity(cfg.max_mesh_verts),
         }
     }
 
@@ -290,6 +442,7 @@ impl Renderer {
         self.frame.params = params;
         self.frame.textures.clone_from(&self.textures);
         self.frame.shadow_tris.clear();
+        self.frame.bump_tris.clear();
         match self.shadow {
             Some(st) => self.frame.shadow.setup(view, proj, self.light_dir, &st),
             None => self.frame.shadow.active = false,
@@ -297,6 +450,8 @@ impl Renderer {
         self.stats = RenderStats::default();
         self.view_proj = *proj * *view;
         self.eye = view.inverse().transform_point(Vec3::ZERO);
+        self.frame.params.eye = self.eye;
+        self.setup_light_maps();
         self.proj_y = proj.at(1, 1);
         let m = &self.view_proj;
         let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
@@ -342,10 +497,15 @@ impl Renderer {
             _ => NO_TEXTURE,
         };
         self.current_alpha = (surface.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // A lightmap without its texture is drawn plain.
+        self.current_baked = shading == Shading::Baked && self.current_tex != NO_TEXTURE;
+        // A decal's card is drawn as a card here (the GPU projects it).
+        let shading = if (shading == Shading::Baked && !self.current_baked) || shading == Shading::Decal { Shading::Flat } else { shading };
         let range = range.clamp(mesh.indices.len());
         self.submit_mesh(mesh, model, tint, shading, surface, range);
         self.current_tex = NO_TEXTURE;
         self.current_alpha = 255;
+        self.current_baked = false;
     }
 
     fn submit_mesh(&mut self, mesh: &Mesh, model: &Mat4, tint: Vec3, shading: Shading, surface: &Surface, range: std::ops::Range<usize>) {
@@ -367,10 +527,26 @@ impl Renderer {
                 map.raster(s[t[0] as usize], s[t[1] as usize], s[t[2] as usize]);
             }
         }
+        // Casters into the omni/spot shadow cubes being redrawn.
+        if surface.cast_shadow && mesh.vertices.len() <= self.world_scratch.capacity() {
+            let r = mesh.bounds_radius * scale;
+            let into: [bool; MAX_LIGHT_SHADOWS] = std::array::from_fn(|i| self.light_refresh[i] && self.frame.light_maps[i].touches(c, r));
+            if into.iter().any(|&x| x) {
+                self.world_scratch.clear();
+                self.world_scratch.extend(mesh.vertices.iter().map(|v| model.transform_point(v.pos)));
+                let w = &self.world_scratch;
+                for (_, map) in self.frame.light_maps.iter_mut().enumerate().filter(|(i, _)| into[*i]) {
+                    for t in indices.chunks_exact(3) {
+                        map.raster(w[t[0] as usize], w[t[1] as usize], w[t[2] as usize]);
+                    }
+                }
+            }
+        }
         if !self.sphere_visible(c, mesh.bounds_radius * scale) {
             self.stats.meshes_culled += 1;
             return;
         }
+        self.local_lights.touching(c, mesh.bounds_radius * scale, &mut self.mesh_lights);
         if mesh.vertices.len() > self.clip.capacity() {
             // Fixed budget: refuse instead of growing.
             self.stats.tris_dropped += (indices.len() / 3) as u32;
@@ -379,26 +555,41 @@ impl Renderer {
         let nmat = if shading == Shading::Vertex { model.inverse().transpose() } else { Mat4::IDENTITY };
         let vp = self.view_proj;
         let emission = surface.emission;
-        let uv_scale = surface.uv_scale;
+        let (uv_scale, uv_offset) = (surface.uv_scale, surface.uv_offset);
         // Highlight: none for matte surfaces (the default), so plain meshes
         // cost nothing extra.
         let smooth = 1.0 - surface.roughness.clamp(0.0, 1.0);
         let spec_k = smooth * smooth;
-        let lit = shading != Shading::Unlit;
+        let lit = shading != Shading::Unlit && shading != Shading::Baked;
         let spec = lit && spec_k > 0.001;
         let shininess = 4.0 + spec_k * 124.0;
         let metal = surface.metallic.clamp(0.0, 1.0);
         let diffuse_k = 1.0 - 0.7 * metal;
         let (eye, light_dir, light_color, flat_ambient, sky) = (self.eye, self.light_dir, self.light_color, self.ambient, self.sky_ambient);
+        let locals = self.mesh_lights;
+        let has_locals = lit && locals.count > 0;
+        let hfog = self.frame.params.height_fog;
+        // Light probes (a moving mesh in a LightmapGI scene) or the frame's.
+        let sky = surface.ambient.map(|a| (a[0], a[1], a[2])).or(sky);
         let ambient_of = move |n: Vec3| match sky {
             Some(s) => hemisphere(s, n),
             None => flat_ambient,
         };
         let shadowing = self.frame.shadow.active && lit;
+        // The mesh's lights that have a shadow cube.
+        let slots = self.light_slots;
+        let cubed: [Option<rail_render::LocalLight>; MAX_LIGHT_SHADOWS] = std::array::from_fn(|i| {
+            let p = slots[i]?;
+            locals.as_slice().iter().find(|l| l.shadow && l.pos == p).copied().filter(|_| has_locals)
+        });
         // Lit color of a point: albedo × (ambient + diffuse) + highlight +
         // emission; and (with shadows) the share of it without the sun.
-        let shade = move |albedo: Vec3, n: Vec3, p: Vec3| -> (Vec3, f32) {
-            let ambient = ambient_of(n);
+        let shade = move |albedo: Vec3, n: Vec3, p: Vec3| -> (Vec3, f32, [f32; MAX_LIGHT_SHADOWS]) {
+            let mut ambient = ambient_of(n);
+            if has_locals {
+                // Omni and spot lights: not the sun, so shadows keep them.
+                ambient += locals.diffuse(p, n) * diffuse_k;
+            }
             let mut col = albedo.mul_elem(ambient + light_color * (n.dot(light_dir).max(0.0) * diffuse_k));
             if spec {
                 let h = (light_dir + (eye - p).normalize_or_zero()).normalize_or_zero();
@@ -407,34 +598,76 @@ impl Renderer {
             }
             let col = col + emission;
             let sk = if shadowing { sun_share(albedo.mul_elem(ambient) + emission, col) } else { 1.0 };
-            (col, sk)
+            let lk = cubed.map(|l| l.map_or(0.0, |l| sun_share(albedo.mul_elem(l.diffuse(p, n) * diffuse_k), col)));
+            (col, sk, lk)
         };
+        // Wind: only materials that sway, and only with wind.
+        let (wind, time) = (self.frame.params.wind, self.frame.params.time);
+        let sways = surface.wind > 0.0 && wind.strength > 0.0;
+        let origin = model.transform_point(Vec3::ZERO);
         self.clip.clear();
         for v in &mesh.vertices {
-            let world = model.transform_point(v.pos);
+            let mut world = model.transform_point(v.pos);
+            if sways {
+                world += wind.sway(origin, (world.y - origin.y) * surface.wind, time);
+            }
             let mut col = v.color.mul_elem(tint);
             let mut sk = 1.0;
+            let mut lk = [0.0; MAX_LIGHT_SHADOWS];
             if shading == Shading::Vertex {
                 let n = nmat.transform_vector(v.normal).normalize_or_zero();
-                (col, sk) = shade(col, n, world);
+                (col, sk, lk) = shade(col, n, world);
             } else if shading == Shading::Unlit {
                 col += emission;
+            } else if shading == Shading::Baked {
+                // The texture holds the lit color / 2; its alpha the share
+                // that stays in sun shadow (read per pixel: `TRI_BAKED`).
+                col = Vec3::splat(2.0) + emission;
+                sk = 0.0;
             }
-            let uv = Vec2::new(v.uv.x * uv_scale.x, v.uv.y * uv_scale.y);
-            self.clip.push(ClipVert { pos: vp.mul_vec4(world.extend(1.0)), col, world, uv, sk });
+            let uv = Vec2::new(v.uv.x * uv_scale.x + uv_offset.x, v.uv.y * uv_scale.y + uv_offset.y);
+            let fog = if hfog.is_on() { hfog.amount(eye, world) } else { 0.0 };
+            self.clip.push(ClipVert { pos: vp.mul_vec4(world.extend(1.0)), col, world, uv, sk, lk, fog });
         }
+        // Normal map: only with a color texture (its coordinates are what the
+        // pixels step), lit, and a sun.
+        let bump_tex = match surface.normal_texture {
+            Some(t) if lit && self.current_tex != NO_TEXTURE && surface.normal_scale > 0.0 && self.textures.as_ref().is_some_and(|s| s.get(t).is_some_and(|i| i.w > 0 && i.h > 0)) => Some(t.0),
+            _ => None,
+        };
+        let sun_lum = (light_color.x + light_color.y + light_color.z) * (1.0 / 3.0) * diffuse_k;
+        let bump_scale = surface.normal_scale;
         let clip = std::mem::take(&mut self.clip);
         for t in indices.chunks_exact(3) {
             self.stats.tris_in += 1;
             let mut a = clip[t[0] as usize];
             let mut b = clip[t[1] as usize];
             let mut c = clip[t[2] as usize];
+            self.tri_bump = bump_tex.and_then(|tex| {
+                let (e1, e2) = (b.world - a.world, c.world - a.world);
+                let (du1, dv1, du2, dv2) = (b.uv.x - a.uv.x, b.uv.y - a.uv.y, c.uv.x - a.uv.x, c.uv.y - a.uv.y);
+                let det = du1 * dv2 - du2 * dv1;
+                if det.abs() < 1e-12 {
+                    return None;
+                }
+                let n = e1.cross(e2).normalize_or_zero();
+                let n = if n.dot(eye - a.world) < 0.0 { -n } else { n };
+                let tu = ((e1 * dv2 - e2 * dv1) * (1.0 / det)).normalize_or_zero();
+                // Up in the image (green): against +v.
+                let tv = -((e2 * du1 - e1 * du2) * (1.0 / det)).normalize_or_zero();
+                let l = light_dir;
+                let lt = [l.dot(tu) * bump_scale, l.dot(tv) * bump_scale, l.dot(n)];
+                let amb = ambient_of(n);
+                let a_lum = (amb.x + amb.y + amb.z) * (1.0 / 3.0);
+                let den = a_lum + sun_lum * lt[2].max(0.0);
+                (den > 1e-4).then(|| BumpTri { tex, light: lt, k0: a_lum / den, k1: sun_lum / den })
+            });
             if shading == Shading::Flat {
                 let n = (b.world - a.world).cross(c.world - a.world).normalize_or_zero();
-                if spec || emission != Vec3::ZERO || diffuse_k < 1.0 {
+                if spec || emission != Vec3::ZERO || diffuse_k < 1.0 || has_locals {
                     let center = (a.world + b.world + c.world) * (1.0 / 3.0);
                     for v in [&mut a, &mut b, &mut c] {
-                        (v.col, v.sk) = shade(v.col, n, center);
+                        (v.col, v.sk, v.lk) = shade(v.col, n, center);
                     }
                 } else {
                     let amb = ambient_of(n);
@@ -448,15 +681,17 @@ impl Renderer {
                     c.sk = sk;
                 }
             }
-            self.emit_tri(&a, &b, &c, self.cull_backfaces);
+            self.emit_tri(&a, &b, &c, self.cull_backfaces && !surface.double_sided);
         }
+        self.tri_bump = None;
         self.clip = clip;
     }
 
     /// Unlit world-space quad (decals, effects). Optionally two-sided.
     pub fn draw_quad(&mut self, p: [Vec3; 4], color: Vec3, two_sided: bool) {
         let vp = self.view_proj;
-        let cv = |w: Vec3| ClipVert { pos: vp.mul_vec4(w.extend(1.0)), col: color, world: w, uv: Vec2::ZERO, sk: 1.0 };
+        let (hf, eye) = (self.frame.params.height_fog, self.eye);
+        let cv = |w: Vec3| ClipVert { pos: vp.mul_vec4(w.extend(1.0)), col: color, world: w, uv: Vec2::ZERO, sk: 1.0, lk: [0.0; MAX_LIGHT_SHADOWS], fog: hf.amount(eye, w) };
         let (a, b, c, d) = (cv(p[0]), cv(p[1]), cv(p[2]), cv(p[3]));
         self.stats.tris_in += 2;
         self.emit_tri(&a, &b, &c, !two_sided);
@@ -487,6 +722,15 @@ impl Renderer {
     }
 
     fn emit_tri(&mut self, a: &ClipVert, b: &ClipVert, c: &ClipVert, cull: bool) {
+        // Height fog: its color toward the triangle (a little brighter
+        // toward the sun), when any corner is in fog.
+        let hf = &self.frame.params.height_fog;
+        self.tri_fog = if hf.is_on() && (a.fog > 0.002 || b.fog > 0.002 || c.fog > 0.002) {
+            let dir = ((a.world + b.world + c.world) * (1.0 / 3.0) - self.eye).normalize_or_zero();
+            pack_rgb(hf.color_toward(dir, self.light_dir, self.light_color))
+        } else {
+            NO_FOG
+        };
         let oa = outcode(&a.pos);
         let ob = outcode(&b.pos);
         let oc = outcode(&c.pos);
@@ -494,7 +738,7 @@ impl Renderer {
             return; // fully outside one frustum plane
         }
         // Shadowed: its corners' places in the shadow map.
-        let shadowed = self.frame.shadow.active && (a.sk < 0.999 || b.sk < 0.999 || c.sk < 0.999);
+        let shadowed = self.frame.shadow.active && (a.sk < 0.999 || b.sk < 0.999 || c.sk < 0.999) || [a, b, c].iter().any(|v| v.lk.iter().any(|&k| k > 0.001));
         if (oa | ob | oc) & NEEDS_CLIP == 0 {
             let sa = self.project(a);
             let sb = self.project(b);
@@ -531,14 +775,22 @@ impl Renderer {
         }
     }
 
-    /// A corner's shadow-map position and shadow scale (not yet × 1/w).
+    /// A corner's shadow attributes (see `ShadowTri`, not yet × 1/w).
     #[inline]
-    fn shadow_corner(&self, v: &ClipVert) -> [f32; 4] {
-        if !self.frame.shadow.active {
-            return [0.0, 0.0, 0.0, 1.0];
+    fn shadow_corner(&self, v: &ClipVert) -> [f32; SHADOW_ATTRS] {
+        let mut out = [0.0; SHADOW_ATTRS];
+        out[3] = 1.0;
+        if self.frame.shadow.active {
+            let m = self.frame.shadow.project(v.world);
+            out[..4].copy_from_slice(&[m.x, m.y, m.z, v.sk]);
         }
-        let m = self.frame.shadow.project(v.world);
-        [m.x, m.y, m.z, v.sk]
+        for (i, map) in self.frame.light_maps.iter().enumerate() {
+            if map.active && v.lk[i] > 0.0 {
+                let q = v.world - map.pos;
+                out[4 + 4 * i..8 + 4 * i].copy_from_slice(&[q.x, q.y, q.z, v.lk[i]]);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -558,11 +810,12 @@ impl Renderer {
             wz: v.world.z * iw,
             u: v.uv.x * iw,
             v: v.uv.y * iw,
+            f: v.fog * iw,
         }
     }
 
     #[inline]
-    fn push_screen_tri(&mut self, a: ScreenVert, b: ScreenVert, c: ScreenVert, cull: bool, sh: Option<[[f32; 4]; 3]>) {
+    fn push_screen_tri(&mut self, a: ScreenVert, b: ScreenVert, c: ScreenVert, cull: bool, sh: Option<[[f32; SHADOW_ATTRS]; 3]>) {
         // With y pointing down, counter-clockwise (front) faces have negative area.
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
         if area.abs() < 1e-6 {
@@ -585,7 +838,16 @@ impl Renderer {
         let maxy = a.y.max(b.y).max(c.y);
         let tex = self.current_tex;
         let alpha = self.current_alpha;
-        let flags = self.classify(&v) | if tex != NO_TEXTURE { TRI_TEX } else { 0 } | if alpha < 255 { TRI_DOOR } else { 0 };
+        let flags = self.classify(&v) | if tex != NO_TEXTURE { TRI_TEX } else { 0 } | if alpha < 255 { TRI_DOOR } else { 0 } | if self.current_baked { TRI_BAKED } else { 0 };
+        let mut bump = u32::MAX;
+        let mut flags = flags;
+        if let Some(b) = self.tri_bump {
+            if tex != NO_TEXTURE && self.frame.bump_tris.len() < self.frame.bump_tris.capacity() {
+                bump = self.frame.bump_tris.len() as u32;
+                self.frame.bump_tris.push(b);
+                flags |= TRI_BUMP;
+            }
+        }
         let mut v = v;
         if flags & TRI_DIMMED != 0 {
             // Fold the dimming into the vertex colors: free per pixel.
@@ -596,20 +858,19 @@ impl Renderer {
                 sv.b *= d;
             }
         }
-        let mut flags = flags;
         let mut shadow = u32::MAX;
         if let Some(h) = sh {
             if self.frame.shadow_tris.len() < self.frame.shadow_tris.capacity() {
                 let pre = |k: usize| {
                     let (c, iw) = (h[order[k]], v[k].iw);
-                    [c[0] * iw, c[1] * iw, c[2] * iw, c[3] * iw]
+                    c.map(|x| x * iw)
                 };
                 shadow = self.frame.shadow_tris.len() as u32;
                 self.frame.shadow_tris.push(ShadowTri { v: [pre(0), pre(1), pre(2)] });
                 flags |= TRI_SHADOW;
             }
         }
-        self.frame.tris.push(ScreenTri { v, miny, maxy, tex, alpha, flags, shadow });
+        self.frame.tris.push(ScreenTri { v, miny, maxy, tex, alpha, flags, shadow, bump, hfog: self.tri_fog });
         self.stats.tris_out += 1;
     }
 
@@ -676,6 +937,48 @@ impl Renderer {
         (cx * cx + cz * cz).sqrt() - r > vis.range
     }
 
+    /// Pick the lights that get shadow cubes this frame and clear the ones
+    /// to redraw.
+    fn setup_light_maps(&mut self) {
+        self.light_frame = self.light_frame.wrapping_add(1);
+        let mut picked: [Option<(f32, rail_render::LocalLight)>; MAX_LIGHT_SHADOWS] = [None; MAX_LIGHT_SHADOWS];
+        if self.light_shadows {
+            for l in self.local_lights.as_slice().iter().filter(|l| l.shadow && l.range > 0.0) {
+                let d = (l.pos - self.eye).length() - l.range;
+                // Keep the nearest, in order.
+                let mut cur = (d, *l);
+                for slot in &mut picked {
+                    match slot {
+                        None => {
+                            *slot = Some(cur);
+                            break;
+                        }
+                        Some(s) if cur.0 < s.0 => std::mem::swap(s, &mut cur),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (i, p) in picked.iter().enumerate() {
+            let map = &mut self.frame.light_maps[i];
+            let Some((_, l)) = p else {
+                map.active = false;
+                self.light_slots[i] = None;
+                self.light_refresh[i] = false;
+                continue;
+            };
+            // The same light as last frame: redrawn every second frame
+            // (two lights take turns); a new one at once.
+            let same = map.active && self.light_slots[i].is_some() && (map.pos - l.pos).length() < 0.5 && map.range == l.range && (map.size == crate::light_shadow::SPOT_FACE) == l.is_spot();
+            let refresh = !same || (self.light_frame as usize + i) % 2 == 0;
+            if refresh {
+                map.setup(l);
+            }
+            self.light_slots[i] = Some(l.pos);
+            self.light_refresh[i] = refresh;
+        }
+    }
+
     /// Rasterize the frame on the calling thread.
     pub fn flush(&mut self, fb: &mut Framebuffer) {
         debug_assert_eq!(fb.width(), self.frame.params.width);
@@ -688,7 +991,7 @@ impl Renderer {
 
     /// Hand the frame data to a worker pool (no copy, no allocation).
     pub fn take_frame(&mut self) -> FrameData {
-        let empty = FrameData { tris: Vec::new(), points: Vec::new(), params: self.frame.params, textures: None, shadow: ShadowMap::default(), shadow_tris: Vec::new() };
+        let empty = FrameData { tris: Vec::new(), points: Vec::new(), params: self.frame.params, textures: None, shadow: ShadowMap::default(), shadow_tris: Vec::new(), bump_tris: Vec::new(), light_maps: Default::default() };
         std::mem::replace(&mut self.frame, empty)
     }
 
@@ -830,6 +1133,20 @@ mod look_tests {
         assert_eq!(px[0], (t.lut[255] as u32) << 16 | (t.lut[128] as u32) << 8);
         let brighter = ToneCurve::filmic(2.0);
         assert!(brighter.lut[100] > t.lut[100]);
+        // Grading: none in the plain classic look; grey with saturation 0;
+        // a vignette darkens the corners only.
+        assert!(ToneCurve::for_look(&rail_render::Look::CLASSIC).is_none());
+        let grey = rail_render::Look { grade: rail_render::ColorGrade { saturation: 0.0, ..Default::default() }, ..rail_render::Look::CLASSIC };
+        let g = ToneCurve::for_look(&grey).unwrap();
+        let mut px = [0x00ff_0000];
+        g.apply(&mut px);
+        assert_eq!(px[0] >> 16 & 255, px[0] & 255, "grey: {:06x}", px[0]);
+        let vig = rail_render::Look { grade: rail_render::ColorGrade { vignette: 0.8, ..Default::default() }, ..rail_render::Look::CLASSIC };
+        let v = ToneCurve::for_look(&vig).unwrap();
+        let mut img = vec![0x0080_8080u32; 16 * 8];
+        v.apply_rows(&mut img, 16, 0, 16, 8);
+        assert_eq!(img[4 * 16 + 8], 0x0080_8080, "the middle stays");
+        assert!(img[0] & 255 < 0x50, "a corner is darker: {:06x}", img[0]);
         // Sky ambient: up-facing surfaces get the sky above, down-facing the ground.
         let s = (Vec3::new(0.0, 0.0, 1.0), Vec3::ONE, Vec3::new(1.0, 0.0, 0.0));
         assert_eq!(hemisphere(s, Vec3::Y), s.0);

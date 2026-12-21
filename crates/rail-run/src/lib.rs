@@ -7,7 +7,11 @@
 //! rail-run --project path/to/project.rail [--scene-file other.rscn]
 //! rail-run ... --renderer auto|software|gpu   (default: the project's setting)
 //! rail-run ... --stats --collisions   (stats line; collision shape wireframes)
+//! rail-run ... --debug 127.0.0.1:6007  (script debugger: connect to the editor)
 //! ```
+//!
+//! With `--debug` (or `RAIL_DEBUG=HOST:PORT`), also for an exported game,
+//! breakpoints and stepping come from the editor's Debugger tab.
 //!
 //! An exported game is this program with the project's files packed at its
 //! end (Export Project → Single file): it unpacks them once into a cache
@@ -36,6 +40,8 @@ struct Game {
     tap: OutputTap,
     ticker: StatsTicker,
     lines: Vec<String>,
+    /// The editor's script debugger, when started with `--debug`.
+    link: Option<rail_runtime::debug_link::GameLink>,
     /// Sound out of the speakers (None: no device, or built without the
     /// `audio` feature: the game runs silently).
     #[cfg(feature = "audio")]
@@ -63,6 +69,15 @@ impl Scene for Game {
     fn raw_input(&mut self, raw: &RawInput) {
         self.host.raw_input(raw);
     }
+    // The scripts' mouse capture (Input.set_mouse_mode) and window requests
+    // (Display.set_fullscreen, set_window_size, Game.quit, VSync) reach
+    // the window.
+    fn wants_cursor_grab(&self) -> bool {
+        self.host.wants_cursor_grab()
+    }
+    fn app_requests(&mut self, out: &mut Vec<rail_app::AppRequest>) {
+        self.host.app_requests(out);
+    }
     fn update(&mut self, dt: f32, input: &mut ActionState) {
         if self.stop.load(Ordering::Relaxed) {
             let r = &mut self.host.runner;
@@ -72,7 +87,17 @@ impl Scene for Game {
             std::process::exit(0);
         }
         self.host.runner.paused = self.paused.load(Ordering::Relaxed);
+        if let Some(l) = &mut self.link {
+            l.pump();
+        }
         self.host.update(dt, input);
+        if let Some(l) = &mut self.link {
+            l.pump();
+            if !l.connected() {
+                println!("The debugger (editor) went away; the game runs on.");
+                self.link = None;
+            }
+        }
         self.forward_output();
         if let Some(line) = self.ticker.tick(dt, &self.host.runner) {
             println!("{line}");
@@ -177,9 +202,24 @@ pub fn run(setup: impl Fn(&mut rail_runtime::ScriptHost) + 'static) {
         tap: OutputTap::default(),
         ticker: StatsTicker::default(),
         lines: Vec::new(),
+        link: None,
         #[cfg(feature = "audio")]
         _audio: audio,
     };
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(addr) = rail_runtime::debug_link::GameLink::address(&args) {
+        let name = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| scene_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        match rail_runtime::debug_link::GameLink::connect(&addr, &name) {
+            Ok(l) => {
+                println!("Script debugger: connected to the editor at {addr}.");
+                game.link = Some(l);
+            }
+            Err(e) => println!("WARNING: could not reach the script debugger at {addr} ({e}); running without it."),
+        }
+    }
+    // A game uses Esc itself (a pause menu); the window's close button or
+    // Game.quit() end it, unless the project wants Esc to quit.
+    cfg.esc_quits = project.as_ref().is_some_and(|p| p.esc_quits);
     if let Some(p) = &project {
         game.host.apply_project(p);
         cfg.title = p.name.clone();
@@ -259,5 +299,37 @@ fn attach_gpu(eng: &mut Engine, win: &rail_app::DesktopWindow, vsync: bool) {
     match rail_render_wgpu::present_to_window(gpu, window, vsync) {
         Ok(()) => println!("The GPU draws straight to the window (VSync {}).", if vsync { "on" } else { "off" }),
         Err(e) => println!("WARNING: the GPU cannot draw straight to the window ({e}); showing its frames the slower way."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_game_passes_mouse_capture_and_fullscreen_to_the_window() {
+        let dir = std::env::temp_dir().join(format!("rail-run-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rscn"), r#"Scene(name: "main", nodes: [(name: "root", kind: Node3D, data: Script(file: "main.rail"))])"#).unwrap();
+        std::fs::write(dir.join("main.rail"), "func ready():\n    Display.set_fullscreen(true)\n    Input.set_mouse_mode(\"captured\")\n").unwrap();
+        let host = GameHost::load_with(&dir.join("main.rscn"), &dir, |_| {}).unwrap();
+        let mut game = Game {
+            host,
+            paused: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            tap: OutputTap::default(),
+            ticker: StatsTicker::default(),
+            lines: Vec::new(),
+            link: None,
+            #[cfg(feature = "audio")]
+            _audio: None,
+        };
+        game.update(1.0 / 60.0, &mut ActionState::default());
+        let mut reqs = Vec::new();
+        game.app_requests(&mut reqs);
+        assert_eq!(reqs, vec![rail_app::AppRequest::Window(rail_app::WindowRequest::Fullscreen(true))]);
+        assert!(game.wants_cursor_grab());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

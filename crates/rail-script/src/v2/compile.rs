@@ -171,6 +171,9 @@ pub const BUILTINS: &[(&str, u8, u8, Ty)] = &[
     ("Input.get_mouse_wheel", 0, 0, Ty::Float),
     ("Input.set_mouse_mode", 1, 1, Ty::Void),
     ("Input.is_mouse_captured", 0, 0, Ty::Bool),
+    ("Input.get_joy_axis", 1, 1, Ty::Float),
+    ("Input.get_joy_vector", 0, 1, Ty::Vec2),
+    ("Input.is_joy_connected", 0, 0, Ty::Bool),
     ("Time.now", 0, 0, Ty::Float),
     ("Save.write", 2, 2, Ty::Bool),
     ("Save.read", 1, 2, Ty::Any),
@@ -184,7 +187,31 @@ pub const BUILTINS: &[(&str, u8, u8, Ty)] = &[
     ("Navigation.get_path", 2, 2, Ty::Array),
     ("Navigation.get_closest_point", 1, 1, Ty::Vec3),
     ("typeof", 1, 1, Ty::Str),
+    ("move_toward", 3, 3, Ty::Any),
+    ("lerp_angle", 3, 3, Ty::Float),
+    ("smoothstep", 3, 3, Ty::Float),
+    ("wrapf", 3, 3, Ty::Float),
+    ("tween_property", 4, 5, Ty::Float),
+    ("tr", 1, 1, Ty::Str),
+    ("Game.set_locale", 1, 1, Ty::Bool),
+    ("Game.get_locale", 0, 0, Ty::Str),
+    ("Game.get_locales", 0, 0, Ty::Array),
+    ("Game.quit", 0, 0, Ty::Void),
+    ("Game.set_paused", 1, 1, Ty::Void),
+    ("Game.is_paused", 0, 0, Ty::Bool),
+    ("Game.set_time_scale", 1, 1, Ty::Void),
+    ("Game.get_time_scale", 0, 0, Ty::Float),
+    ("Game.get_fps", 0, 0, Ty::Float),
+    ("Display.set_fullscreen", 1, 1, Ty::Void),
+    ("Display.is_fullscreen", 0, 0, Ty::Bool),
+    ("Display.set_window_size", 2, 2, Ty::Void),
+    ("Display.get_window_size", 0, 0, Ty::Vec2),
+    ("Display.set_vsync", 1, 1, Ty::Void),
+    ("Display.is_vsync", 0, 0, Ty::Bool),
 ];
+
+/// Names of the built-in classes (`Input.is_action_pressed(..)`).
+pub const CLASSES: &[&str] = &["Input", "Time", "Audio", "Save", "Navigation", "Game", "Display"];
 
 /// Node methods: callable on this node directly (`queue_free()`) or on a
 /// node value (`$Door.queue_free()`): (name, min, max, result).
@@ -208,12 +235,13 @@ pub const NODE_METHODS: &[(&str, u8, u8, Ty)] = &[
     ("get_root_rotation", 0, 0, Ty::Float),
     ("apply_impulse", 1, 1, Ty::Void),
     ("set_linear_velocity", 1, 1, Ty::Void),
-    ("raycast", 2, 2, Ty::Dict),
-    ("spawn_scene", 1, 1, Ty::Void),
+    ("raycast", 2, 3, Ty::Dict),
+    ("spawn_scene", 1, 2, Ty::Node),
     ("change_scene", 1, 1, Ty::Void),
     ("play_sound", 1, 1, Ty::Void),
     ("play_animation", 1, 1, Ty::Void),
     ("play", 0, 2, Ty::Void),
+    ("play_at", 1, 1, Ty::Void),
     ("queue", 1, 1, Ty::Void),
     ("stop", 0, 0, Ty::Void),
     ("pause", 0, 0, Ty::Void),
@@ -241,12 +269,23 @@ pub const NODE_METHODS: &[(&str, u8, u8, Ty)] = &[
     ("has_focus", 0, 0, Ty::Bool),
     ("restart", 0, 0, Ty::Void),
     ("emit_burst", 1, 1, Ty::Void),
+    ("set_bone_rotation", 2, 2, Ty::Void),
+    ("set_bone_scale", 2, 2, Ty::Void),
     ("get_next_path_position", 0, 0, Ty::Vec3),
     ("is_navigation_finished", 0, 0, Ty::Bool),
     ("is_target_reachable", 0, 0, Ty::Bool),
     ("distance_to_target", 0, 0, Ty::Float),
     ("get_current_path", 0, 0, Ty::Array),
     ("look_at", 1, 1, Ty::Void),
+    ("get_forward", 0, 0, Ty::Vec3),
+    ("get_right", 0, 0, Ty::Vec3),
+    ("get_up", 0, 0, Ty::Vec3),
+    ("start", 0, 1, Ty::Void),
+    ("is_stopped", 0, 0, Ty::Bool),
+    ("has_method", 1, 1, Ty::Bool),
+    ("call", 1, 9, Ty::Any),
+    ("get", 1, 1, Ty::Any),
+    ("set", 2, 2, Ty::Void),
 ];
 
 /// Properties of a node: (name, type in 3D, type in 2D).
@@ -267,7 +306,7 @@ pub const NODE_PROPS: &[(&str, Ty, Ty)] = &[
 /// Methods of built-in value types, for checks and autocomplete.
 pub fn value_methods(t: Ty) -> &'static [(&'static str, Ty)] {
     match t {
-        Ty::Vec2 | Ty::Vec3 => &[("length", Ty::Float), ("normalized", Ty::Any), ("dot", Ty::Float), ("cross", Ty::Vec3), ("lerp", Ty::Any), ("distance_to", Ty::Float), ("abs", Ty::Any)],
+        Ty::Vec2 | Ty::Vec3 => &[("length", Ty::Float), ("normalized", Ty::Any), ("dot", Ty::Float), ("cross", Ty::Vec3), ("lerp", Ty::Any), ("distance_to", Ty::Float), ("abs", Ty::Any), ("rotated", Ty::Any), ("angle", Ty::Float), ("length_squared", Ty::Float), ("direction_to", Ty::Any)],
         Ty::Color => &[("lerp", Ty::Color), ("to_html", Ty::Str)],
         Ty::Array => &[("size", Ty::Int), ("append", Ty::Void), ("push_back", Ty::Void), ("pop_back", Ty::Any), ("has", Ty::Bool), ("clear", Ty::Void), ("erase", Ty::Void), ("insert", Ty::Void), ("is_empty", Ty::Bool), ("pick_random", Ty::Any)],
         Ty::Dict => &[("size", Ty::Int), ("has", Ty::Bool), ("keys", Ty::Array), ("values", Ty::Array), ("get", Ty::Any), ("erase", Ty::Void), ("is_empty", Ty::Bool), ("clear", Ty::Void)],
@@ -286,7 +325,7 @@ fn fields_of(t: Ty) -> &'static [(&'static str, Ty)] {
     }
 }
 
-pub const LIFECYCLE: &[&str] = &["ready", "update", "physics_update", "input", "exit"];
+pub const LIFECYCLE: &[&str] = &["ready", "update", "physics_update", "paused_update", "input", "exit"];
 
 // ------------------------------------------------------------------ compiler
 
@@ -436,7 +475,8 @@ impl<'s> Compiler<'s> {
                 },
                 None => (default_for(declared), declared),
             };
-            let ty = if declared != Ty::Any { declared } else { init_ty };
+            // `var x = null`: holds anything later (a node, a list, ...).
+            let ty = if declared != Ty::Any { declared } else if init_ty == Ty::Null { Ty::Any } else { init_ty };
             if declared != Ty::Any && init_ty != Ty::Any && !declared.accepts(init_ty) {
                 return err(v.init.as_ref().map(|e| e.pos).unwrap_or(v.pos), format!("'{}' is declared as {} but its value is {}", v.name, declared.name(), init_ty.name()));
             }
@@ -655,7 +695,7 @@ impl<'s> Compiler<'s> {
                         declared
                     }
                 };
-                let ty = if declared != Ty::Any { declared } else { t };
+                let ty = if declared != Ty::Any { declared } else if t == Ty::Null { Ty::Any } else { t };
                 let slot = self.add_local(&v.name, ty);
                 self.emit(Op::StoreLocal(slot), v.pos);
             }
@@ -982,7 +1022,7 @@ impl<'s> Compiler<'s> {
         cands.extend(NODE_PROPS.iter().map(|p| p.0));
         cands.extend(BUILTINS.iter().map(|b| b.0).filter(|b| !b.contains('.')));
         cands.extend(NODE_METHODS.iter().map(|b| b.0));
-        cands.extend(["Input", "Time", "Audio", "Save", "Navigation", "delta"]);
+        cands.extend(CLASSES.iter().copied().chain(["delta"]));
         let e = ScriptError::new(pos, format!("unknown name '{n}'"));
         match suggest(n, cands) {
             Some(h) => e.with_hint(h),
@@ -1086,7 +1126,7 @@ impl<'s> Compiler<'s> {
             ExprKind::Member(obj, field) => {
                 // Static "classes".
                 if let ExprKind::Name(c) = &obj.kind {
-                    if (c == "Input" || c == "Time" || c == "Audio" || c == "Save" || c == "Navigation") && self.lookup_local(c).is_none() {
+                    if CLASSES.contains(&c.as_str()) && self.lookup_local(c).is_none() {
                         return err(e.pos, format!("{c}.{field} must be called, like {c}.{field}(...)"));
                     }
                     if self.lookup_local(c).is_none() && self.prog.var(c).is_none() && !NODE_PROPS.iter().any(|p| p.0 == c) && self.prog.signals.iter().any(|s| s.name == *c) {
@@ -1196,7 +1236,7 @@ impl<'s> Compiler<'s> {
                     }
                     self.emit(Op::CallBuiltin(bi as u16, args.len() as u8), pos);
                     return Ok(match (n.as_str(), tys.first()) {
-                        ("abs" | "sign" | "min" | "max" | "clamp" | "lerp", Some(t)) if *t != Ty::Any => *t,
+                        ("abs" | "sign" | "min" | "max" | "clamp" | "lerp" | "move_toward", Some(t)) if *t != Ty::Any => *t,
                         _ => ret,
                     });
                 }
@@ -1219,7 +1259,7 @@ impl<'s> Compiler<'s> {
             }
             ExprKind::Member(obj, m) => {
                 if let ExprKind::Name(c) = &obj.kind {
-                    if (c == "Input" || c == "Time" || c == "Audio" || c == "Save" || c == "Navigation") && self.lookup_local(c).is_none() {
+                    if CLASSES.contains(&c.as_str()) && self.lookup_local(c).is_none() {
                         let full = format!("{c}.{m}");
                         let Some(bi) = BUILTINS.iter().position(|b| b.0 == full) else {
                             let opts = BUILTINS.iter().filter_map(|b| b.0.strip_prefix(&format!("{c}.")).map(|s| s.to_string())).collect::<Vec<_>>();
@@ -1232,13 +1272,18 @@ impl<'s> Compiler<'s> {
                         let (_, lo, hi, ret) = BUILTINS[bi];
                         check_count(&full, args.len(), lo, hi, pos)?;
                         let tys = self.args(args)?;
-                        if let Some(i) = (c == "Input").then(|| tys.iter().position(|t| !matches!(t, Ty::Str | Ty::Any))).flatten() {
+                        if let Some(i) = (c == "Input" && !m.starts_with("get_joy")).then(|| tys.iter().position(|t| !matches!(t, Ty::Str | Ty::Any))).flatten() {
                             let what = if m == "set_mouse_mode" { "the mode must be text: \"captured\" or \"visible\"" } else { "the action name must be text, like \"jump\"" };
                             return err(args[i].pos, what);
                         }
                         self.emit(Op::CallBuiltin(bi as u16, args.len() as u8), pos);
                         return Ok(ret);
                     }
+                }
+                // self.f(...): a function of this script.
+                if matches!(obj.kind, ExprKind::SelfRef) && self.prog.func(m).is_some() {
+                    let direct = Expr { kind: ExprKind::Name(m.clone()), pos: callee.pos };
+                    return self.call(&direct, args, pos);
                 }
                 let ot = self.expr(obj)?;
                 let ret = match ot {
@@ -1247,18 +1292,13 @@ impl<'s> Compiler<'s> {
                             check_count(m, args.len(), *lo, *hi, pos)?;
                             *r
                         }
-                        None => {
-                            let e = ScriptError::new(callee.pos, format!("a node has no function '{m}'"));
-                            return Err(match suggest(m, NODE_METHODS.iter().map(|x| x.0)) {
-                                Some(h) => e.with_hint(h),
-                                None => e,
-                            });
-                        }
+                        // A function of that node's script (checked when it runs).
+                        None => Ty::Any,
                     },
                     Ty::Any => Ty::Any,
                     t => match value_methods(t).iter().find(|x| x.0 == m) {
                         Some((_, r)) => {
-                            if *r == Ty::Any && matches!(t, Ty::Vec2 | Ty::Vec3) && (m == "normalized" || m == "lerp" || m == "abs") {
+                            if *r == Ty::Any && matches!(t, Ty::Vec2 | Ty::Vec3) && matches!(m.as_str(), "normalized" | "lerp" | "abs" | "rotated" | "direction_to") {
                                 t
                             } else {
                                 *r

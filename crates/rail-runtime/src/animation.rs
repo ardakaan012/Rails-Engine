@@ -46,6 +46,11 @@ struct Skin {
     /// Bone turns as they were before IK changed them (put back next frame,
     /// so IK starts from the animation, not from its own last result).
     ik_undo: Vec<(usize, Quat)>,
+    /// Extra turn and scale per bone set by scripts (`set_bone_rotation`,
+    /// `set_bone_scale`), added on top of the animation before IK.
+    extra: Vec<(usize, Quat, Vec3)>,
+    /// Bones as they were before `extra` changed them (put back next frame).
+    extra_undo: Vec<(usize, rail_render::anim::Trs)>,
 }
 
 /// What a track resolves to this frame.
@@ -95,6 +100,8 @@ pub struct Animations {
     /// SkeletonIK3D nodes found this frame (reused).
     iks: Vec<NodeId>,
     has_ik: bool,
+    /// Some skin has script turns / scales (`set_bone_extra`).
+    has_extra: bool,
     /// Clips fitted to another skeleton: (clip, model, fitted clip).
     retargets: Vec<(Arc<Clip>, Arc<Model>, Arc<Clip>)>,
     /// Top-level state changes of AnimationTrees: (tree, new state).
@@ -329,7 +336,7 @@ impl Animations {
                     n.kind = NodeKind::MeshInstance { mesh: own, tint, shading, material };
                 }
                 let pose = sk.rest_pose();
-                self.skins.push(Skin { node: id, model, mesh: own, pose, touched: false, palette: Vec::new(), ik_undo: Vec::new() });
+                self.skins.push(Skin { node: id, model, mesh: own, pose, touched: false, palette: Vec::new(), ik_undo: Vec::new(), extra: Vec::new(), extra_undo: Vec::new() });
                 self.skins.len() - 1
             }
         };
@@ -352,6 +359,11 @@ impl Animations {
                     }
                 }
                 s.touched = true;
+            }
+            for (b, t) in s.extra_undo.drain(..) {
+                if let Some(l) = s.pose.local.get_mut(b) {
+                    *l = t;
+                }
             }
         }
         for s in &mut self.skins {
@@ -494,6 +506,16 @@ impl Animations {
             }
             self.apply_values(root, values, tree, lib, meshes);
         }
+        // Turns and scales from scripts, on top of the animation.
+        for s in &mut self.skins {
+            for &(b, r, sc) in &s.extra {
+                let Some(l) = s.pose.local.get_mut(b) else { continue };
+                s.extra_undo.push((b, *l));
+                l.r = (r * l.r).normalize();
+                l.s = Vec3::new(l.s.x * sc.x, l.s.y * sc.y, l.s.z * sc.z);
+                s.touched = true;
+            }
+        }
         // IK after the animation: targets placed by bone attachments (a
         // rifle in the right hand) are where this frame's pose puts them.
         if self.has_ik {
@@ -511,6 +533,132 @@ impl Animations {
             if let Some(m) = meshes.get_mut(s.mesh) {
                 skin_mesh(&s.model.mesh, &s.palette, m);
             }
+        }
+        self.follow_bones(tree, lib);
+    }
+
+    /// A script's extra turn (`rot`) and/or scale of a bone of the skinned
+    /// model `node` shows, kept until changed (identity / 1: removed).
+    pub fn set_bone_extra(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId, bone: &str, rot: Option<Quat>, scale: Option<Vec3>) -> Result<(), String> {
+        let si = self.skin_index(tree, lib, meshes, node).ok_or("this MeshInstance3D shows no skinned model")?;
+        let sk = self.skins[si].model.skeleton.as_ref().ok_or("this MeshInstance3D shows no skinned model")?;
+        let b = sk.find(bone).ok_or_else(|| format!("the model has no bone '{bone}'"))?;
+        self.set_bone_extra_at(tree, lib, meshes, node, b, rot, scale)
+    }
+
+    /// `set_bone_extra` by the bone's index (nothing to look up).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_bone_extra_at(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId, b: usize, rot: Option<Quat>, scale: Option<Vec3>) -> Result<(), String> {
+        let si = self.skin_index(tree, lib, meshes, node).ok_or("this MeshInstance3D shows no skinned model")?;
+        let s = &mut self.skins[si];
+        let sk = s.model.skeleton.as_ref().ok_or("this MeshInstance3D shows no skinned model")?;
+        if b >= sk.bones.len() {
+            return Err(format!("the model has no bone {b} (it has {})", sk.bones.len()));
+        }
+        if s.pose.local.len() < sk.bones.len() {
+            s.pose = sk.rest_pose();
+        }
+        let i = match s.extra.iter().position(|e| e.0 == b) {
+            Some(i) => i,
+            None => {
+                s.extra.push((b, Quat::IDENTITY, Vec3::ONE));
+                s.extra.len() - 1
+            }
+        };
+        if let Some(r) = rot {
+            s.extra[i].1 = r.normalize();
+        }
+        if let Some(sc) = scale {
+            s.extra[i].2 = sc;
+        }
+        let (_, r, sc) = s.extra[i];
+        if (r.w.abs() > 0.999_999) && (sc - Vec3::ONE).length() < 1e-6 {
+            s.extra.remove(i);
+        }
+        self.has_extra = self.skins.iter().any(|s| !s.extra.is_empty());
+        Ok(())
+    }
+
+    /// The skinned model `node` shows and each bone's place in model
+    /// space now (rest pose if nothing moved it yet).
+    pub fn bone_globals(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId) -> Option<(Arc<Model>, Vec<Mat4>)> {
+        let si = self.skin_index(tree, lib, meshes, node)?;
+        let s = &self.skins[si];
+        let sk = s.model.skeleton.as_ref()?;
+        Some((s.model.clone(), (0..sk.bones.len()).map(|i| sk.global_of(&s.pose, i)).collect()))
+    }
+
+    /// The part of the skinned model `node` that `bone` and the bones below
+    /// it move, as it is posed now (model space, no bone weights).
+    pub fn part_mesh(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId, bone: usize) -> Option<rail_render::Mesh> {
+        let si = self.skin_index(tree, lib, meshes, node)?;
+        let s = &self.skins[si];
+        let sk = s.model.skeleton.as_ref()?;
+        if bone >= sk.bones.len() {
+            return None;
+        }
+        let posed = meshes.get(s.mesh)?;
+        rail_render::anim::split_part(posed, &s.model.mesh.skin, &sk.branch(bone))
+    }
+
+    /// Each bone's world matrix now into `world` (by index) and, the first
+    /// time, their names into `names`; reuses both buffers. False when
+    /// `node` shows no skinned model.
+    pub fn bone_world_into(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId, world: &mut Vec<Mat4>, names: &mut Vec<Rc<str>>) -> bool {
+        let Some(si) = self.skin_index(tree, lib, meshes, node) else { return false };
+        let Some(g) = tree.global(node) else { return false };
+        let s = &self.skins[si];
+        let Some(sk) = s.model.skeleton.as_ref() else { return false };
+        if names.len() != sk.bones.len() {
+            names.clear();
+            names.extend(sk.bones.iter().map(|b| Rc::from(b.name.as_str())));
+        }
+        world.clear();
+        for (i, b) in sk.bones.iter().enumerate() {
+            let local = s.pose.local.get(i).unwrap_or(&b.rest).to_mat4();
+            let m = match b.parent {
+                Some(p) if p < i => world[p] * local,
+                _ => b.pre * local,
+            };
+            world.push(m);
+        }
+        for m in world.iter_mut() {
+            *m = g * *m;
+        }
+        true
+    }
+
+    /// Put bones where `globals` says (model space; others keep their turn
+    /// relative to their parent, so they come along), skin the mesh and
+    /// move the BoneAttachment3D nodes. For ragdolls.
+    pub fn set_bone_globals(&mut self, tree: &mut SceneTree, lib: &MeshLibrary, meshes: &mut MeshStore, node: NodeId, globals: &[(usize, Mat4)]) {
+        let Some(si) = self.skin_index(tree, lib, meshes, node) else { return };
+        let s = &mut self.skins[si];
+        let Some(sk) = s.model.skeleton.as_ref() else { return };
+        if s.pose.local.len() < sk.bones.len() {
+            s.pose = sk.rest_pose();
+        }
+        let n = sk.bones.len();
+        let mut g: Vec<Mat4> = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = &sk.bones[i];
+            let parent = match b.parent {
+                Some(p) if p < i => g[p],
+                _ => b.pre,
+            };
+            match globals.iter().find(|x| x.0 == i) {
+                Some((_, m)) => {
+                    let (t, r, sc) = (parent.inverse() * *m).to_trs();
+                    s.pose.local[i] = rail_render::anim::Trs { t, r: r.normalize(), s: sc };
+                    g.push(*m);
+                }
+                None => g.push(parent * s.pose.local[i].to_mat4()),
+            }
+        }
+        s.touched = true;
+        sk.palette(&s.pose, &mut s.palette);
+        if let Some(m) = meshes.get_mut(s.mesh) {
+            skin_mesh(&s.model.mesh, &s.palette, m);
         }
         self.follow_bones(tree, lib);
     }
@@ -656,7 +804,7 @@ impl Animations {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.animators.is_empty() && self.trees.is_empty() && !self.has_attachments && !self.has_ik
+        self.animators.is_empty() && self.trees.is_empty() && !self.has_attachments && !self.has_ik && !self.has_extra
     }
 }
 

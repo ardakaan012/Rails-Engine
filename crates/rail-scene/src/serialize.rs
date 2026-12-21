@@ -24,6 +24,7 @@
 //! to the tree and hands it to the game. A scene file is also a prefab:
 //! instance it any number of times.
 
+use crate::render::MAX_MULTIMESH;
 use crate::prefab::{Prefab, PrefabNode};
 use crate::tree::{Body, JointType, Name, NodeId, NodeKind, RootMotionSetting, SceneTree, Shape, Stretch, Transform, UiAlign, UiRect, Widget};
 use rail_assets::{parse_ron, to_ron, Value};
@@ -255,6 +256,19 @@ fn control_to_value(rect: &UiRect, w: &Widget, res: &dyn SceneResources) -> Valu
             f.extend([("columns", Value::num(columns)), ("separation", Value::tup(&[separation.x, separation.y]))]);
         }
         Widget::Margin { margin } => f.push(("margin", Value::tup(&margin))),
+        Widget::LineEdit { color, text_color, size, radius, max_length, secret, editable } => {
+            f.extend([("color", rgba(color)), ("text_color", rgba(text_color)), ("size", Value::num(size)), ("radius", Value::num(radius)), ("max_length", Value::num(max_length)), ("secret", Value::Bool(secret)), ("editable", Value::Bool(editable))]);
+        }
+        Widget::Slider { value, min, max, step, fill, back, .. } => {
+            f.extend([("value", Value::num(value)), ("min", Value::num(min)), ("max", Value::num(max)), ("step", Value::num(step)), ("fill", rgba(fill)), ("back", rgba(back))]);
+        }
+        Widget::CheckBox { checked, color, text_color, size, disabled } => {
+            f.extend([("checked", Value::Bool(checked)), ("color", rgba(color)), ("text_color", rgba(text_color)), ("size", Value::num(size)), ("disabled", Value::Bool(disabled))]);
+        }
+        Widget::ScrollContainer { scroll, bar } => f.extend([("scroll", Value::num(scroll)), ("bar", rgba(bar))]),
+        Widget::OptionButton { selected, color, text_color, size, radius } => {
+            f.extend([("selected", Value::num(selected)), ("color", rgba(color)), ("text_color", rgba(text_color)), ("size", Value::num(size)), ("radius", Value::num(radius))]);
+        }
     }
     // Style fields only when the control overrides them (else: the theme's).
     let style = w.style_fields();
@@ -334,6 +348,39 @@ fn control_from_value(type_name: &str, v: &Value, res: &mut dyn SceneResources) 
             separation: f("separation").and_then(|s| s.floats::<2>()).map(|s| Vec2::new(s[0], s[1])).unwrap_or(separation),
         },
         Widget::Margin { margin } => Widget::Margin { margin: four("margin", margin)? },
+        Widget::LineEdit { color, text_color, size, radius, max_length, secret, editable } => Widget::LineEdit {
+            color: read_rgba(f("color"), color)?,
+            text_color: read_rgba(f("text_color"), text_color)?,
+            size: num(f("size"), size)?.clamp(1.0, 512.0),
+            radius: num(f("radius"), radius)?,
+            max_length: int(f("max_length"), max_length)?,
+            secret: b("secret", secret),
+            editable: b("editable", editable),
+        },
+        Widget::Slider { value, min, max, step, vertical, fill, back } => Widget::Slider {
+            value: num(f("value"), value)?,
+            min: num(f("min"), min)?,
+            max: num(f("max"), max)?,
+            step: num(f("step"), step)?.max(0.0),
+            vertical,
+            fill: read_rgba(f("fill"), fill)?,
+            back: read_rgba(f("back"), back)?,
+        },
+        Widget::CheckBox { checked, color, text_color, size, disabled } => Widget::CheckBox {
+            checked: b("checked", checked),
+            color: read_rgba(f("color"), color)?,
+            text_color: read_rgba(f("text_color"), text_color)?,
+            size: num(f("size"), size)?.clamp(1.0, 512.0),
+            disabled: b("disabled", disabled),
+        },
+        Widget::ScrollContainer { scroll, bar } => Widget::ScrollContainer { scroll: num(f("scroll"), scroll)?.max(0.0), bar: read_rgba(f("bar"), bar)? },
+        Widget::OptionButton { selected, color, text_color, size, radius } => Widget::OptionButton {
+            selected: num(f("selected"), selected as f32)? as i32,
+            color: read_rgba(f("color"), color)?,
+            text_color: read_rgba(f("text_color"), text_color)?,
+            size: num(f("size"), size)?.clamp(1.0, 512.0),
+            radius: num(f("radius"), radius)?,
+        },
     };
     Ok(Some(NodeKind::Control { rect, widget }))
 }
@@ -429,7 +476,7 @@ fn int(v: Option<&Value>, def: u32) -> Result<u32, String> {
 }
 
 /// A WorldEnvironment's look: only what differs from the classic look.
-fn look_to_fields(l: &rail_render::Look, f: &mut Vec<(&'static str, Value)>) {
+fn look_to_fields(l: &rail_render::Look, f: &mut Vec<(&'static str, Value)>, res: &dyn SceneResources) {
     let c = rail_render::Look::CLASSIC;
     if l.filmic {
         f.push(("tonemap", Value::ident("Aces")));
@@ -451,9 +498,43 @@ fn look_to_fields(l: &rail_render::Look, f: &mut Vec<(&'static str, Value)>) {
     if l.fxaa {
         f.push(("fxaa", Value::Bool(true)));
     }
+    // Height fog: only when it is on.
+    let (g, o) = (&l.fog, rail_render::HeightFog::OFF);
+    if g.is_on() {
+        f.push(("fog_color", Value::tup(&[g.color.x, g.color.y, g.color.z])));
+        let fog = [("fog_density", g.density, -1.0), ("fog_height", g.height, o.height), ("fog_falloff", g.falloff, o.falloff), ("fog_start", g.start, o.start), ("fog_sun_scatter", g.sun_scatter, o.sun_scatter), ("volumetric_fog", g.volumetric, o.volumetric)];
+        for (k, v, d) in fog {
+            if v != d {
+                f.push((k, Value::num(v)));
+            }
+        }
+    }
+    // Color grading: what differs from neutral.
+    let (g, n) = (&l.grade, rail_render::ColorGrade::NEUTRAL);
+    if let Some(t) = g.lut {
+        f.push(("grade_lut", Value::str(&res.texture_path(t.0).unwrap_or_default())));
+    }
+    let nums = [("lut_strength", g.lut_strength, n.lut_strength), ("saturation", g.saturation, n.saturation), ("contrast", g.contrast, n.contrast), ("tint_strength", g.tint_strength, n.tint_strength), ("vignette", g.vignette, n.vignette), ("grain", g.grain, n.grain)];
+    for (k, v, d) in nums {
+        if v != d {
+            f.push((k, Value::num(v)));
+        }
+    }
+    for (k, v) in [("shadows_tint", g.shadows), ("midtones_tint", g.midtones), ("highlights_tint", g.highlights)] {
+        if v != Vec3::ONE {
+            f.push((k, Value::tup(&[v.x, v.y, v.z])));
+        }
+    }
+    // Wind: only when it blows.
+    let w = &l.wind;
+    if w.strength > 0.0 {
+        f.push(("wind_strength", Value::num(w.strength)));
+        f.push(("wind_direction", Value::num(w.direction)));
+        f.push(("wind_speed", Value::num(w.speed)));
+    }
 }
 
-fn look_from_fields<'v>(f: &impl Fn(&str) -> Option<&'v Value>) -> Result<rail_render::Look, String> {
+fn look_from_fields<'v>(f: &impl Fn(&str) -> Option<&'v Value>, res: &mut dyn SceneResources) -> Result<rail_render::Look, String> {
     let c = rail_render::Look::CLASSIC;
     let filmic = match f("tonemap").map(|t| t.as_ident().or(t.as_str()).unwrap_or("")) {
         None => false,
@@ -471,6 +552,41 @@ fn look_from_fields<'v>(f: &impl Fn(&str) -> Option<&'v Value>) -> Result<rail_r
         bloom: num(f("bloom"), c.bloom)?,
         bloom_threshold: num(f("bloom_threshold"), c.bloom_threshold)?,
         fxaa: f("fxaa").and_then(|b| b.as_bool()).unwrap_or(false),
+        fog: {
+            let o = rail_render::HeightFog::OFF;
+            rail_render::HeightFog {
+                color: read_v3(f("fog_color"), o.color)?,
+                density: num(f("fog_density"), o.density)?,
+                height: num(f("fog_height"), o.height)?,
+                falloff: num(f("fog_falloff"), o.falloff)?,
+                start: num(f("fog_start"), o.start)?,
+                sun_scatter: num(f("fog_sun_scatter"), o.sun_scatter)?,
+                volumetric: num(f("volumetric_fog"), o.volumetric)?,
+            }
+        },
+        grade: {
+            let n = rail_render::ColorGrade::NEUTRAL;
+            let lut = match f("grade_lut").and_then(|v| v.as_str()).map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => Some(rail_render::TextureHandle(res.texture(p)?)),
+                None => None,
+            };
+            rail_render::ColorGrade {
+                lut,
+                lut_strength: num(f("lut_strength"), n.lut_strength)?,
+                saturation: num(f("saturation"), n.saturation)?,
+                contrast: num(f("contrast"), n.contrast)?,
+                shadows: read_v3(f("shadows_tint"), n.shadows)?,
+                midtones: read_v3(f("midtones_tint"), n.midtones)?,
+                highlights: read_v3(f("highlights_tint"), n.highlights)?,
+                tint_strength: num(f("tint_strength"), n.tint_strength)?,
+                vignette: num(f("vignette"), n.vignette)?,
+                grain: num(f("grain"), n.grain)?,
+            }
+        },
+        wind: {
+            let c = rail_render::Wind::CALM;
+            rail_render::Wind { direction: num(f("wind_direction"), c.direction)?, strength: num(f("wind_strength"), c.strength)?, speed: num(f("wind_speed"), c.speed)? }
+        },
     }
     .sanitized())
 }
@@ -480,6 +596,8 @@ fn shading_name(s: Shading) -> &'static str {
         Shading::Flat => "Flat",
         Shading::Vertex => "Vertex",
         Shading::Unlit => "Unlit",
+        // Only made at load time; a saved node keeps its own shading.
+        Shading::Baked | Shading::Decal => "Flat",
     }
 }
 
@@ -555,13 +673,61 @@ fn kind_to_value(k: &NodeKind, res: &dyn SceneResources) -> Value {
             }
             Value::st("Light", f)
         }
+        NodeKind::Sprite3D { texture, pixel_size, color, billboard, sheet } => {
+            let mut f = sprite_fields(res, texture, Vec2::ONE, color, sheet);
+            f.retain(|x| x.0 != "size");
+            f.push(("pixel_size", Value::num(pixel_size)));
+            if billboard {
+                f.push(("billboard", Value::Bool(true)));
+            }
+            Value::st("Sprite3D", f)
+        }
+        NodeKind::Label3D { font_size, pixel_size, color, billboard } => {
+            let mut f = vec![("font_size", Value::num(font_size)), ("pixel_size", Value::num(pixel_size)), ("color", v3(color))];
+            if billboard {
+                f.push(("billboard", Value::Bool(true)));
+            }
+            Value::st("Label3D", f)
+        }
+        NodeKind::MultiMesh { count, extent, seed, scale_min, scale_max, random_yaw, thin_start, thin_end } => {
+            let mut f = vec![("count", Value::num(count as f32)), ("extent", v3(extent)), ("seed", Value::num(seed as f32)), ("scale_min", Value::num(scale_min)), ("scale_max", Value::num(scale_max)), ("random_yaw", Value::Bool(random_yaw))];
+            if thin_end > 0.0 {
+                f.push(("thin_start", Value::num(thin_start)));
+                f.push(("thin_end", Value::num(thin_end)));
+            }
+            Value::st("MultiMesh", f)
+        }
+        NodeKind::Decal { texture, size, color, sheet } => Value::st("Decal", sprite_fields(res, texture, size, color, sheet)),
+        NodeKind::Ragdoll { mass, thickness } => Value::st("Ragdoll3D", vec![("mass", Value::num(mass)), ("thickness", Value::num(thickness))]),
+        NodeKind::Path3D { closed } => Value::st("Path3D", if closed { vec![("closed", Value::Bool(true))] } else { Vec::new() }),
+        NodeKind::PathFollow3D { progress, looping, rotate } => {
+            let mut f = Vec::new();
+            if progress != 0.0 {
+                f.push(("progress", Value::num(progress)));
+            }
+            if !looping {
+                f.push(("looping", Value::Bool(false)));
+            }
+            if !rotate {
+                f.push(("rotate", Value::Bool(false)));
+            }
+            Value::st("PathFollow3D", f)
+        }
+        NodeKind::Timer { wait_time, one_shot, autostart } => Value::st("Timer", vec![("wait_time", Value::num(wait_time)), ("one_shot", Value::Bool(one_shot)), ("autostart", Value::Bool(autostart))]),
+        NodeKind::SpotLight { color, intensity, range, angle, shadow } => {
+            let mut f = vec![("color", v3(color)), ("intensity", Value::num(intensity)), ("range", Value::num(range)), ("angle", Value::num(angle))];
+            if shadow {
+                f.push(("shadow", Value::Bool(true)));
+            }
+            Value::st("SpotLight", f)
+        }
         NodeKind::WorldEnvironment { sky, energy, look } => {
             let sky = match sky {
                 crate::tree::Sky::Gradient { top, horizon, ground, sun_size } => Value::st("Gradient", vec![("top", v3(top)), ("horizon", v3(horizon)), ("ground", v3(ground)), ("sun_size", Value::num(sun_size))]),
                 crate::tree::Sky::Panorama { texture } => Value::Tuple(Some("Panorama".into()), vec![Value::str(&res.texture_path(texture).unwrap_or_default())]),
             };
             let mut f = vec![("sky", sky), ("energy", Value::num(energy))];
-            look_to_fields(&look, &mut f);
+            look_to_fields(&look, &mut f, res);
             Value::st("WorldEnvironment", f)
         }
         NodeKind::StaticBody { body } => body_to_value("StaticBody", &body, false),
@@ -580,6 +746,8 @@ fn kind_to_value(k: &NodeKind, res: &dyn SceneResources) -> Value {
                 ("joint", Value::ident(match joint {
                     JointType::Pin => "Pin",
                     JointType::Distance => "Distance",
+                    JointType::Hinge => "Hinge",
+                    JointType::Slider => "Slider",
                 })),
                 ("other", Value::str(other.as_str())),
                 ("min", Value::num(min)),
@@ -670,6 +838,10 @@ fn kind_to_value(k: &NodeKind, res: &dyn SceneResources) -> Value {
                 ("max_slope", Value::num(nav.max_slope)),
             ],
         ),
+        NodeKind::Lightmap { settings } => Value::st(
+            "LightmapGI",
+            vec![("texel_size", Value::num(settings.texel)), ("bounces", Value::num(settings.bounces as u32)), ("quality", Value::num(settings.quality as u32))],
+        ),
         NodeKind::NavAgent { agent } => Value::st("NavigationAgent3D", vec![("path_desired_distance", Value::num(agent.path_distance)), ("target_desired_distance", Value::num(agent.target_distance))]),
         NodeKind::Animator { library, autoplay, speed, root_motion } => Value::st(
             "Animator",
@@ -759,6 +931,52 @@ fn kind_from_value(v: &Value, res: &mut dyn SceneResources, resources: Option<&V
             range: num(f("range"), 0.0)?,
             shadow: f("shadow").and_then(|s| s.as_bool()).unwrap_or(false),
         },
+        "Sprite3D" => {
+            let (texture, _, color, sheet) = read_sprite(v, res)?;
+            NodeKind::Sprite3D { texture, pixel_size: num(f("pixel_size"), 0.01)?.max(1e-5), color, billboard: f("billboard").and_then(|b| b.as_bool()).unwrap_or(false), sheet }
+        }
+        "Decal" => {
+            let (texture, size, color, sheet) = read_sprite(v, res)?;
+            NodeKind::Decal { texture, size: size.max(Vec2::splat(0.001)), color, sheet }
+        }
+        "Label3D" => NodeKind::Label3D {
+            font_size: num(f("font_size"), 32.0)?.clamp(1.0, 1024.0),
+            pixel_size: num(f("pixel_size"), 0.005)?.max(1e-5),
+            color: read_v3(f("color"), Vec3::ONE)?,
+            billboard: f("billboard").and_then(|b| b.as_bool()).unwrap_or(false),
+        },
+        "MultiMesh" => {
+            let scale_min = num(f("scale_min"), 1.0)?.max(0.001);
+            NodeKind::MultiMesh {
+                count: num(f("count"), 100.0)?.clamp(0.0, MAX_MULTIMESH as f32) as u32,
+                extent: read_v3(f("extent"), Vec3::new(10.0, 0.0, 10.0))?.max(Vec3::ZERO),
+                seed: num(f("seed"), 1.0)?.max(0.0) as u32,
+                scale_min,
+                scale_max: num(f("scale_max"), 1.0)?.max(scale_min),
+                random_yaw: f("random_yaw").and_then(|b| b.as_bool()).unwrap_or(true),
+                thin_start: num(f("thin_start"), 0.0)?.max(0.0),
+                thin_end: num(f("thin_end"), 0.0)?.max(0.0),
+            }
+        }
+        "Ragdoll3D" => NodeKind::Ragdoll { mass: num(f("mass"), 70.0)?.max(0.1), thickness: num(f("thickness"), 1.0)?.clamp(0.1, 5.0) },
+        "Path3D" => NodeKind::Path3D { closed: f("closed").and_then(|b| b.as_bool()).unwrap_or(false) },
+        "PathFollow3D" => NodeKind::PathFollow3D {
+            progress: num(f("progress"), 0.0)?,
+            looping: f("looping").and_then(|b| b.as_bool()).unwrap_or(true),
+            rotate: f("rotate").and_then(|b| b.as_bool()).unwrap_or(true),
+        },
+        "Timer" => NodeKind::Timer {
+            wait_time: num(f("wait_time"), 1.0)?.max(0.001),
+            one_shot: f("one_shot").and_then(|b| b.as_bool()).unwrap_or(false),
+            autostart: f("autostart").and_then(|b| b.as_bool()).unwrap_or(false),
+        },
+        "SpotLight" => NodeKind::SpotLight {
+            color: read_v3(f("color"), Vec3::ONE)?,
+            intensity: num(f("intensity"), 1.0)?,
+            range: num(f("range"), 5.0)?,
+            angle: num(f("angle"), 45.0)?,
+            shadow: f("shadow").and_then(|b| b.as_bool()).unwrap_or(false),
+        },
         "WorldEnvironment" => {
             let sky = match f("sky") {
                 None => crate::tree::Sky::DEFAULT,
@@ -779,7 +997,7 @@ fn kind_from_value(v: &Value, res: &mut dyn SceneResources, resources: Option<&V
                     _ => return Err("sky must be Gradient(..) or Panorama(\"image.png\")".into()),
                 },
             };
-            NodeKind::WorldEnvironment { sky, energy: num(f("energy"), 1.0)?.max(0.0), look: look_from_fields(&f)? }
+            NodeKind::WorldEnvironment { sky, energy: num(f("energy"), 1.0)?.max(0.0), look: look_from_fields(&f, res)? }
         }
         "StaticBody" | "StaticBody2D" => NodeKind::StaticBody { body: body_from_value(v, name.ends_with("2D"))? },
         "RigidBody" | "RigidBody2D" => NodeKind::RigidBody { body: body_from_value(v, name.ends_with("2D"))? },
@@ -797,6 +1015,8 @@ fn kind_from_value(v: &Value, res: &mut dyn SceneResources, resources: Option<&V
             joint: match f("joint").and_then(|j| j.as_ident()).unwrap_or("Pin") {
                 "Pin" => JointType::Pin,
                 "Distance" => JointType::Distance,
+                "Hinge" => JointType::Hinge,
+                "Slider" => JointType::Slider,
                 other => return Err(format!("unknown joint '{other}' (Pin or Distance)")),
             },
             other: Name::new(f("other").and_then(|o| o.as_str()).unwrap_or("")),
@@ -873,6 +1093,16 @@ fn kind_from_value(v: &Value, res: &mut dyn SceneResources, resources: Option<&V
             active: f("active").and_then(|a| a.as_bool()).unwrap_or(true),
             root_motion: read_root_motion(&f),
         },
+        "LightmapGI" => {
+            let d = crate::lightmap::LightmapSettings::DEFAULT;
+            NodeKind::Lightmap {
+                settings: crate::lightmap::LightmapSettings {
+                    texel: num(f("texel_size"), d.texel)?.clamp(0.005, 10.0),
+                    bounces: num(f("bounces"), d.bounces as f32)?.clamp(0.0, 8.0) as u8,
+                    quality: num(f("quality"), d.quality as f32)?.clamp(0.0, 2.0) as u8,
+                },
+            }
+        }
         "NavigationRegion3D" | "NavRegion" => {
             let d = crate::navigation::NavSettings::default();
             NodeKind::NavRegion {
@@ -1380,7 +1610,7 @@ mod tests {
         let mut res = Names(Vec::new(), Vec::new());
         let src = r#"Scene(name: "e", nodes: [
             (name: "old", kind: WorldEnvironment(sky: Gradient(top: (0, 0, 1), horizon: (1, 1, 1), ground: (0, 0, 0), sun_size: 2), energy: 1)),
-            (name: "new", kind: WorldEnvironment(energy: 1, tonemap: Aces, exposure: 1.2, sky_ambient: 1, shadow_softness: 1.5, ssao: 0.8, ssao_radius: 0.6, bloom: 0.3, bloom_threshold: 1.2, fxaa: true)),
+            (name: "new", kind: WorldEnvironment(energy: 1, tonemap: Aces, exposure: 1.2, sky_ambient: 1, shadow_softness: 1.5, ssao: 0.8, ssao_radius: 0.6, bloom: 0.3, bloom_threshold: 1.2, fxaa: true, fog_color: (0.4, 0.5, 0.6), fog_density: 0.04, fog_height: 1, fog_falloff: 0.3, fog_start: 3, volumetric_fog: 0.5, saturation: 0.7, contrast: 1.1, shadows_tint: (0.5, 0.6, 1), vignette: 0.3, grain: 0.1, wind_strength: 0.4, wind_direction: 45, wind_speed: 1.5)),
         ])"#;
         let doc = SceneDoc::parse(src, &mut res).unwrap();
         let looks: Vec<rail_render::Look> = doc.prefab.nodes.iter().filter_map(|n| match n.kind {
@@ -1390,8 +1620,14 @@ mod tests {
         assert_eq!(looks[0], rail_render::Look::CLASSIC, "older scenes keep the classic look");
         let l = looks[1];
         assert!(l.filmic && l.fxaa && l.exposure == 1.2 && l.ssao_radius == 0.6 && l.bloom_threshold == 1.2);
+        assert_eq!((l.fog.density, l.fog.height, l.fog.falloff, l.fog.start, l.fog.volumetric), (0.04, 1.0, 0.3, 3.0, 0.5));
+        assert_eq!(l.fog.color, Vec3::new(0.4, 0.5, 0.6));
+        assert_eq!((l.grade.saturation, l.grade.contrast, l.grade.shadows, l.grade.vignette, l.grade.grain, l.grade.lut), (0.7, 1.1, Vec3::new(0.5, 0.6, 1.0), 0.3, 0.1, None));
+        assert_eq!(l.wind, rail_render::Wind { direction: 45.0, strength: 0.4, speed: 1.5 });
         let text = doc.to_ron(&res);
+        assert_eq!(text.matches("wind_strength").count(), 1, "calm writes nothing: {text}");
         assert_eq!(text.matches("tonemap").count(), 1, "the classic look writes nothing: {text}");
+        assert_eq!(text.matches("fog_color").count(), 1, "fog off writes nothing: {text}");
         let back = SceneDoc::parse(&text, &mut res).unwrap();
         assert!(matches!(back.prefab.nodes[1].kind, NodeKind::WorldEnvironment { look, .. } if look == l));
         assert!(SceneDoc::parse(r#"Scene(name: "e", nodes: [(name: "x", kind: WorldEnvironment(tonemap: Reinhard))])"#, &mut res).is_err());
@@ -1508,6 +1744,48 @@ mod tests {
         assert!(e.contains("(x, y, z)"), "{e}");
         assert!(SceneDoc::parse("Scene(nodes: [", &mut res).unwrap_err().contains("scene 1:"));
         let _ = MeshStore::new();
+    }
+
+    #[test]
+    fn sprite3d_and_label3d_round_trip() {
+        let src = r#"Scene(name: "w", nodes: [
+            (name: "w", kind: Node3D),
+            (name: "sign", kind: Label3D(font_size: 48, pixel_size: 0.01, color: (1, 0.5, 0), billboard: false), text: "Çıkış"),
+            (name: "tree", kind: Sprite3D(pixel_size: 0.02, billboard: true, hframes: 4, frame: 2)),
+        ])"#;
+        let mut res = Names(Vec::new(), Vec::new());
+        let doc = SceneDoc::parse(src, &mut res).unwrap();
+        let NodeKind::Label3D { font_size, pixel_size, billboard, .. } = doc.prefab.nodes[1].kind else { panic!("{:?}", doc.prefab.nodes[1].kind) };
+        assert_eq!((font_size, pixel_size, billboard), (48.0, 0.01, false));
+        let mut tree = SceneTree::new(16);
+        let root = tree.root();
+        let ids = doc.instantiate(&mut tree, root).unwrap();
+        let text = SceneDoc::capture(&mut tree, ids[0], "w").to_ron(&res);
+        let again = SceneDoc::parse(&text, &mut res).unwrap();
+        assert_eq!(format!("{:?}", again.prefab.nodes.iter().map(|n| n.kind).collect::<Vec<_>>()), format!("{:?}", doc.prefab.nodes.iter().map(|n| n.kind).collect::<Vec<_>>()), "{text}");
+        assert_eq!(again.prefab.texts, doc.prefab.texts);
+    }
+
+    #[test]
+    fn decal_path_and_multimesh_round_trip() {
+        let src = r#"Scene(name: "w", nodes: [
+            (name: "w", kind: Node3D),
+            (name: "mark", kind: Decal(size: (2, 0.5), color: (1, 0, 0), opacity: 0.5)),
+            (name: "route", kind: Path3D(closed: true), text: "0 0 0\n4 0 0\n4 0 4"),
+            (name: "cart", parent: "route", kind: PathFollow3D(progress: 2.5, rotate: false)),
+            (name: "grass", kind: MultiMesh(count: 300, extent: (8, 0, 8), seed: 3, scale_min: 0.5, scale_max: 1.5, random_yaw: false)),
+        ])"#;
+        let mut res = Names(Vec::new(), Vec::new());
+        let doc = SceneDoc::parse(src, &mut res).unwrap();
+        let NodeKind::Decal { size, sheet, .. } = doc.prefab.nodes[1].kind else { panic!("{:?}", doc.prefab.nodes[1].kind) };
+        assert_eq!((size.x, size.y, sheet.opacity), (2.0, 0.5, 0.5));
+        let mut tree = SceneTree::new(16);
+        let root = tree.root();
+        let ids = doc.instantiate(&mut tree, root).unwrap();
+        let text = SceneDoc::capture(&mut tree, ids[0], "w").to_ron(&res);
+        let again = SceneDoc::parse(&text, &mut res).unwrap();
+        assert_eq!(format!("{:?}", again.prefab.nodes.iter().map(|n| n.kind).collect::<Vec<_>>()), format!("{:?}", doc.prefab.nodes.iter().map(|n| n.kind).collect::<Vec<_>>()), "{text}");
+        assert_eq!(again.prefab.texts, doc.prefab.texts);
     }
 
     #[test]

@@ -20,6 +20,8 @@ rail-render = { path = "../rail-render" }
 rail-assets = { path = "../rail-assets" }
 rail-script = { path = "../rail-script" }
 rail-input = { path = "../rail-input" }
+# Gamepads in the Game tab.
+rail-platform = { path = "../rail-platform", features = ["gamepad"] }
 rail-runtime = { path = "../rail-runtime" }
 rail-ui = { path = "../rail-ui" }
 # Sound of the game in the Game tab, and previews.

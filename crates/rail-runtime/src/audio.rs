@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 /// The device rate used until an output device says otherwise.
 pub const DEFAULT_RATE: u32 = 48000;
 
+/// Where a placed one-shot is heard from: world point, unit size, max distance.
+type Place = (Vec3, f32, f32);
+
 pub struct SceneAudio {
     pub mixer: Arc<Mutex<Mixer>>,
     /// Decoded WAV files: handle → (file version, sound).
@@ -27,6 +30,9 @@ pub struct SceneAudio {
     pub log: Vec<String>,
     /// The game is paused: sources hold.
     paused: bool,
+    /// One-shot sounds left at a world point (`play_at`): voice, place,
+    /// unit size and max distance (3D) or None (heard flat).
+    placed: Vec<(VoiceId, Option<Place>)>,
 }
 
 impl Default for SceneAudio {
@@ -42,7 +48,7 @@ fn lock(m: &Mutex<Mixer>) -> std::sync::MutexGuard<'_, Mixer> {
 
 impl SceneAudio {
     pub fn new(mixer: Arc<Mutex<Mixer>>) -> SceneAudio {
-        SceneAudio { mixer, clips: HashMap::new(), voices: Vec::new(), started: HashSet::new(), bad: HashSet::new(), log: Vec::new(), paused: false }
+        SceneAudio { mixer, clips: HashMap::new(), voices: Vec::new(), started: HashSet::new(), bad: HashSet::new(), log: Vec::new(), paused: false, placed: Vec::new() }
     }
 
     /// Read `default_bus_layout.rbus` (Master, Music, SFX without it).
@@ -77,7 +83,10 @@ impl SceneAudio {
             return None;
         }
         let path = lib.audio_path(h).unwrap_or("?").to_string();
-        if bytes.starts_with(b"OggS") {
+        // Import settings (`<sound>.import`): applied to the decoded clip; an
+        // OGG with settings is decoded whole instead of streamed.
+        let imp = lib.audio_import(h);
+        if bytes.starts_with(b"OggS") && imp.is_default() {
             return match rail_audio::vorbis::OggStream::new(bytes.clone()) {
                 Ok(s) => Some(Err(Box::new(s))),
                 Err(e) => {
@@ -94,7 +103,7 @@ impl SceneAudio {
         }
         match rail_audio::decode(bytes) {
             Ok(s) => {
-                let s = Arc::new(s);
+                let s = Arc::new(imp.apply(s));
                 self.clips.insert(h, (version, s.clone()));
                 Some(Ok(s))
             }
@@ -127,6 +136,37 @@ impl SceneAudio {
             m.set_paused(v, true);
         }
         self.voices.push((n, v));
+    }
+
+    /// play_at(position) on an AudioSource: its sound once more, at a
+    /// world point, with its current volume, pitch and bus; it does not stop
+    /// what the node plays and stays where it started (a hit, a shell).
+    pub fn play_node_at(&mut self, tree: &SceneTree, lib: &MeshLibrary, n: NodeId, at: Vec3) {
+        let Some(NodeKind::AudioSource { stream, volume_db, pitch, bus, space, unit_size, max_distance, .. }) = tree.get(n).map(|x| x.kind) else { return };
+        if stream == u32::MAX {
+            let name = tree.get(n).map(|x| x.name.as_str().to_string()).unwrap_or_default();
+            self.log.push(format!("[{name}] play_at(): this AudioSource has no sound file"));
+            return;
+        }
+        let Some(src) = self.source(lib, stream) else { return };
+        let place = (space == AudioSpace::ThreeD).then_some((at, unit_size, max_distance));
+        let spatial = match place {
+            Some((p, u, d)) => {
+                let q = current_camera(tree).map(|c| c.view.transform_point(p)).unwrap_or(p);
+                Spatial::At { pos: [q.x, q.y, q.z], unit_size: u, max_distance: d }
+            }
+            None => Spatial::Flat { pan: 0.0 },
+        };
+        let p = PlayParams { bus: bus.as_str().to_string(), volume_db, pitch, looping: false, spatial, from: 0.0 };
+        let mut m = lock(&self.mixer);
+        let v = match src {
+            Ok(clip) => m.play(clip, &p),
+            Err(stream) => m.play_stream(stream, &p),
+        };
+        if self.paused {
+            m.set_paused(v, true);
+        }
+        self.placed.push((v, place));
     }
 
     pub fn stop_node(&mut self, n: NodeId) {
@@ -208,6 +248,18 @@ impl SceneAudio {
                 }
             };
             m.set_spatial(*v, pos.map(|pos| Spatial::At { pos, unit_size, max_distance }).unwrap_or(Spatial::Flat { pan: 0.0 }));
+            true
+        });
+        // Placed one-shots: heard from where they started as the camera moves.
+        self.placed.retain(|(v, place)| {
+            if !m.is_playing(*v) {
+                return false;
+            }
+            m.set_paused(*v, paused);
+            if let Some((p, u, d)) = place {
+                let q = cam.map(|c| c.transform_point(*p)).unwrap_or(*p);
+                m.set_spatial(*v, Spatial::At { pos: [q.x, q.y, q.z], unit_size: *u, max_distance: *d });
+            }
             true
         });
         m.set_listener([0.0; 3], [1.0, 0.0, 0.0]);

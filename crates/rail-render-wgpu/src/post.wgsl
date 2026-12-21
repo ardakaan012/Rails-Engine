@@ -14,6 +14,13 @@ struct Post {
     look: vec4<f32>,
     // bloom strength, bloom threshold, FXAA (0/1), -.
     look2: vec4<f32>,
+    // Color grading: saturation, contrast, vignette, grain; shadows tint
+    // (× color) + table strength; midtones tint + frame; highlights tint +
+    // on (0/1).
+    grade0: vec4<f32>,
+    grade1: vec4<f32>,
+    grade2: vec4<f32>,
+    grade3: vec4<f32>,
 };
 
 // One bloom pass: the source's texel size and the part of it in use
@@ -165,6 +172,50 @@ fn fs_up(o: VOut) -> @location(0) vec4<f32> {
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(1) @binding(1) var ao_final: texture_2d<f32>;
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
+// The color table: N slices of N×N side by side (blue across slices, red
+// across a slice, green down).
+@group(1) @binding(3) var lut_tex: texture_2d<f32>;
+
+fn lut_sample(c: vec3<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(lut_tex));
+    let n = dims.y;
+    let b = clamp(c.b, 0.0, 1.0) * (n - 1.0);
+    let b0 = floor(b);
+    let b1 = min(b0 + 1.0, n - 1.0);
+    let x = clamp(c.r, 0.0, 1.0) * (n - 1.0) + 0.5;
+    let y = (clamp(c.g, 0.0, 1.0) * (n - 1.0) + 0.5) / n;
+    let a = textureSampleLevel(lut_tex, lin_smp, vec2<f32>((b0 * n + x) / dims.x, y), 0.0).xyz;
+    let d = textureSampleLevel(lut_tex, lin_smp, vec2<f32>((b1 * n + x) / dims.x, y), 0.0).xyz;
+    return mix(a, d, b - b0);
+}
+
+// As rail_render::ColorGrade::apply (+ the table, vignette and grain).
+fn grade(c0: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    var c = c0;
+    if (u.grade1.w > 0.0) {
+        c = mix(c, lut_sample(c), u.grade1.w);
+    }
+    c = (c - 0.5) * u.grade0.y + 0.5;
+    let l0 = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = mix(vec3<f32>(l0), c, u.grade0.x);
+    let l = clamp(l0, 0.0, 1.0);
+    let ws = (1.0 - l) * (1.0 - l);
+    let wh = l * l;
+    let wm = max(1.0 - ws - wh, 0.0);
+    c = c * (u.grade1.xyz * ws + u.grade2.xyz * wm + u.grade3.xyz * wh);
+    if (u.grade0.z > 0.0) {
+        let aspect = u.size.x / u.size.y;
+        let d = vec2<f32>((px.x * u.size.z - 0.5) * aspect, px.y * u.size.w - 0.5);
+        let r = length(d) / sqrt(0.25 * aspect * aspect + 0.25);
+        let t = clamp((r - 0.35) / 0.65, 0.0, 1.0);
+        c = c * (1.0 - u.grade0.z * t * t * (3.0 - 2.0 * t));
+    }
+    if (u.grade0.w > 0.0) {
+        let n = fract(sin(dot(px + vec2<f32>(u.grade2.w * 7.13, u.grade2.w * 3.71), vec2<f32>(12.9898, 78.233))) * 43758.547);
+        c = c + (n - 0.5) * u.grade0.w * 0.2;
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -191,7 +242,10 @@ fn fs_composite(o: VOut) -> @location(0) vec4<f32> {
     if (u.look.x > 0.5) {
         c = to_srgb(aces(c * u.look.y));
     }
-    let out = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.grade3.w > 0.5) {
+        out = grade(out, o.pos.xy);
+    }
     // Luma in alpha, for FXAA.
     return vec4<f32>(out, dot(out, vec3<f32>(0.299, 0.587, 0.114)));
 }

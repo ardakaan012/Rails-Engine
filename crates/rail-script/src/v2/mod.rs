@@ -7,6 +7,7 @@ pub mod api;
 pub mod ast;
 pub mod compile;
 pub mod debug;
+pub mod debug_link;
 pub mod error;
 pub mod lexer;
 pub mod parser;
@@ -102,10 +103,14 @@ pub fn info_of(p: &Program) -> ScriptInfo {
     }
 }
 
+/// A script's variables, shared with a call that comes back into the
+/// script while it runs (A calls B, B calls A).
+pub type Vars = Rc<std::cell::RefCell<Vec<Val>>>;
+
 /// A script running on one node: its variables and parked coroutines.
 pub struct Instance {
     pub program: Rc<Program>,
-    pub vars: Vec<Val>,
+    pub vars: Vars,
     fiber: Fiber,
     waiting: Vec<(Fiber, Wait)>,
 }
@@ -113,11 +118,16 @@ pub struct Instance {
 impl Instance {
     /// Create the instance and run the variables' initial values.
     pub fn new(program: Rc<Program>, me: rail_scene::NodeId, api: &mut dyn Api) -> Result<Instance, ScriptError> {
-        let vars = program.vars.iter().map(|v| v.default.clone()).collect();
+        Instance::new_in(program, Rc::default(), me, api)
+    }
+
+    /// `new`, keeping the variables in `vars` (set to their defaults first).
+    pub fn new_in(program: Rc<Program>, vars: Vars, me: rail_scene::NodeId, api: &mut dyn Api) -> Result<Instance, ScriptError> {
+        *vars.borrow_mut() = program.vars.iter().map(|v| v.default.clone()).collect();
         let mut i = Instance { program, vars, fiber: Fiber::with_capacity(), waiting: Vec::new() };
         let init = i.program.init;
         i.fiber.start(&i.program, init, &[])?;
-        match i.fiber.run(&i.program.clone(), &mut i.vars, me, api)? {
+        match i.fiber.run(&i.program.clone(), &i.vars, me, api)? {
             Outcome::Done(_) => Ok(i),
             Outcome::Suspended(_) => Err(ScriptError::new(Pos::default(), "'await' cannot be used in a variable's initial value")),
         }
@@ -130,13 +140,19 @@ impl Instance {
         for (name, v) in values {
             match self.program.var(name) {
                 Some(i) if self.program.vars[i].export.is_some() => match Val::from_asset(v, self.program.vars[i].ty) {
-                    Some(val) => self.vars[i] = val,
+                    Some(val) => self.vars.borrow_mut()[i] = val,
                     None => problems.push(format!("the saved value of '{name}' does not fit its type {}", self.program.vars[i].ty.name())),
                 },
                 _ => problems.push(format!("the scene sets '{name}', but the script has no exported variable with that name")),
             }
         }
         problems
+    }
+
+    /// An instance on the variables of one that is running (a call that
+    /// came back into it); no initial values run.
+    pub fn sharing(program: Rc<Program>, vars: Vars) -> Instance {
+        Instance { program, vars, fiber: Fiber::with_capacity(), waiting: Vec::new() }
     }
 
     pub fn has(&self, func: &str) -> bool {
@@ -149,7 +165,7 @@ impl Instance {
         let Some(fi) = self.program.func(func) else { return Ok(Val::Null) };
         let prog = self.program.clone();
         self.fiber.start(&prog, fi, args)?;
-        match self.fiber.run(&prog, &mut self.vars, me, api)? {
+        match self.fiber.run(&prog, &self.vars, me, api)? {
             Outcome::Done(v) => Ok(v),
             Outcome::Suspended(w) => {
                 let parked = std::mem::replace(&mut self.fiber, Fiber::with_capacity());
@@ -199,7 +215,7 @@ impl Instance {
     fn resume(&mut self, mut f: Fiber, v: Val, me: rail_scene::NodeId, api: &mut dyn Api) -> Result<(), ScriptError> {
         f.resume_with(v);
         let prog = self.program.clone();
-        if let Outcome::Suspended(w) = f.run(&prog, &mut self.vars, me, api)? {
+        if let Outcome::Suspended(w) = f.run(&prog, &self.vars, me, api)? {
             self.waiting.push((f, w));
         }
         Ok(())
@@ -212,7 +228,7 @@ impl Instance {
         let (mut f, _) = self.waiting.remove(i);
         debug::begin_resume(f.depth());
         let prog = self.program.clone();
-        if let Outcome::Suspended(w) = f.run(&prog, &mut self.vars, me, api)? {
+        if let Outcome::Suspended(w) = f.run(&prog, &self.vars, me, api)? {
             self.waiting.push((f, w));
         }
         Ok(true)
@@ -233,7 +249,7 @@ impl Instance {
         for (i, v) in self.program.vars.iter().enumerate() {
             if let Some(j) = next.program.var(&v.name) {
                 if next.program.vars[j].ty == v.ty {
-                    next.vars[j] = self.vars[i].clone();
+                    next.vars.borrow_mut()[j] = self.vars.borrow()[i].clone();
                 }
             }
         }

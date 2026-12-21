@@ -18,7 +18,7 @@ const GPU: Option<rail_runtime::GpuStarter> = Some(rail_render_wgpu::start);
 const GPU: Option<rail_runtime::GpuStarter> = None;
 
 /// egui keys the game can read, and the engine key each one is.
-const KEYS: [(egui::Key, Key); 37] = [
+const KEYS: [(egui::Key, Key); 53] = [
     (egui::Key::W, Key::W),
     (egui::Key::A, Key::A),
     (egui::Key::S, Key::S),
@@ -50,6 +50,22 @@ const KEYS: [(egui::Key, Key); 37] = [
     (egui::Key::Num2, Key::Num2),
     (egui::Key::Num3, Key::Num3),
     (egui::Key::Num4, Key::Num4),
+    (egui::Key::B, Key::B),
+    (egui::Key::H, Key::H),
+    (egui::Key::I, Key::I),
+    (egui::Key::J, Key::J),
+    (egui::Key::K, Key::K),
+    (egui::Key::L, Key::L),
+    (egui::Key::M, Key::M),
+    (egui::Key::O, Key::O),
+    (egui::Key::P, Key::P),
+    (egui::Key::U, Key::U),
+    (egui::Key::Num5, Key::Num5),
+    (egui::Key::Num6, Key::Num6),
+    (egui::Key::Num7, Key::Num7),
+    (egui::Key::Num8, Key::Num8),
+    (egui::Key::Num9, Key::Num9),
+    (egui::Key::Num0, Key::Num0),
     (egui::Key::F1, Key::F1),
     (egui::Key::F2, Key::F2),
     (egui::Key::F3, Key::F3),
@@ -74,6 +90,8 @@ pub struct EmbeddedGame {
     _audio: Option<rail_audio_device::AudioOutput>,
     /// Which renderer the game uses, for Output (`Renderer: ...`).
     pub renderer_line: String,
+    /// Gamepads (read while the game has the focus).
+    pads: rail_platform::Gamepads,
     /// Short name of the renderer for the corner of the Game tab.
     renderer_short: &'static str,
 }
@@ -92,7 +110,7 @@ impl EmbeddedGame {
                 None
             }
         };
-        Ok(EmbeddedGame { session, texture: None, rgba: Vec::new(), last: Instant::now(), raw: RawInput::default(), rect: None, focused: true, fresh: true, _audio: audio, renderer_line, renderer_short })
+        Ok(EmbeddedGame { session, texture: None, rgba: Vec::new(), last: Instant::now(), raw: RawInput::default(), rect: None, focused: true, fresh: true, _audio: audio, renderer_line, renderer_short, pads: rail_platform::Gamepads::new() })
     }
 
     /// The game's mixer (the Audio tab's meters and live bus changes).
@@ -111,7 +129,10 @@ impl EmbeddedGame {
         let dt = (now - self.last).as_secs_f32();
         self.last = now;
         match (self.focused, self.rect) {
-            (true, Some(rect)) => read_input(ctx, rect, &mut self.raw, self.session.host.runner.mouse_captured),
+            (true, Some(rect)) => {
+                read_input(ctx, rect, &mut self.raw, self.session.host.runner.mouse_captured);
+                self.pads.poll(&mut self.raw);
+            }
             _ => {
                 let (x, y) = (self.raw.mouse_x, self.raw.mouse_y);
                 self.raw = RawInput::default();
@@ -121,6 +142,13 @@ impl EmbeddedGame {
         }
         self.session.frame(&self.raw, dt, out);
         self.fresh = true;
+    }
+
+    /// The game asked to quit (Game.quit()) this frame. Window changes
+    /// (Display.*) do not apply to the editor's Game tab.
+    pub fn take_quit(&mut self) -> bool {
+        let reqs = std::mem::take(&mut self.session.host.runner.app_requests);
+        reqs.contains(&rail_runtime::AppRequest::Quit)
     }
 
     /// The game's scripts captured the mouse (Input.set_mouse_mode("captured")).

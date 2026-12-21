@@ -275,6 +275,9 @@ fn finish(app: &mut EditorApp, p: &Preset, dir: &Path, runner: Option<PathBuf>) 
     if let Some(z) = &e.zip {
         msg.push_str(&format!("\nand {}", z.display()));
     }
+    for w in &e.warnings {
+        msg.push_str(&format!("\nNote: {w}"));
+    }
     app.log(msg.clone());
     let folder = e.program.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf());
     Ok((msg, folder))

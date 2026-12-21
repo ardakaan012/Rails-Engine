@@ -1,9 +1,12 @@
-//! A glTF model's materials, made into project files when the model is
-//! added to a scene: its images become PNG files and its materials `.rmat`
-//! files in a folder next to the model (`models/hero.glb` →
-//! `models/hero/`). The mesh resource then names them
+//! A model's materials, made into project files when the model is added to
+//! a scene: its images become PNG files and its materials `.rmat` files in
+//! a folder next to the model (`models/hero.glb` → `models/hero/`). The
+//! mesh resource then names them
 //! (`Gltf("models/hero.glb", ["models/hero/Skin.rmat", ...])`), one per
-//! glTF material, so each part of the model is drawn with its own.
+//! material, so each part of the model is drawn with its own. glTF gives
+//! every PBR texture (color, normal, metallic-roughness, occlusion,
+//! emission); an OBJ's MTL file the color, normal and emission maps and
+//! its values (`Obj("models/hut.obj", [...])`).
 //!
 //! Files that are already there are kept (a material edited in the
 //! Material editor is not overwritten when the model is added again).
@@ -11,6 +14,7 @@
 use rail_assets::gltf::{AlphaMode, Model};
 use rail_math::{Vec2, Vec3};
 use rail_render::Material;
+use rail_scene::MaterialTextures;
 use std::path::Path;
 
 /// Decodes an image that is not a PNG (JPEG, ...) to ARGB pixels (alpha in
@@ -68,8 +72,13 @@ fn unique(names: Vec<String>) -> Vec<String> {
 
 /// The `.rmat` file of each glTF material of the model at `rel`.
 pub fn material_paths(rel: &str, model: &Model) -> Vec<String> {
+    material_paths_named(rel, &model.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>())
+}
+
+/// The `.rmat` file of each material, by the materials' names.
+pub fn material_paths_named(rel: &str, names: &[String]) -> Vec<String> {
     let folder = import_folder(rel);
-    let names = unique(model.materials.iter().enumerate().map(|(i, m)| file_name(&m.name, &format!("material_{i}"))).collect());
+    let names = unique(names.iter().enumerate().map(|(i, m)| file_name(m, &format!("material_{i}"))).collect());
     names.into_iter().map(|n| format!("{folder}/{n}.rmat")).collect()
 }
 
@@ -77,8 +86,29 @@ pub fn material_paths(rel: &str, model: &Model) -> Vec<String> {
 /// `material_paths` that exist, "" for the others; None when none exist
 /// (the model is then drawn with its vertex colors, as before).
 pub fn existing_materials(base: &Path, rel: &str, model: &Model) -> Option<Vec<String>> {
-    let list: Vec<String> = material_paths(rel, model).into_iter().map(|p| if base.join(&p).is_file() { p } else { String::new() }).collect();
+    existing_of(base, material_paths(rel, model))
+}
+
+fn existing_of(base: &Path, paths: Vec<String>) -> Option<Vec<String>> {
+    let list: Vec<String> = paths.into_iter().map(|p| if base.join(&p).is_file() { p } else { String::new() }).collect();
     list.iter().any(|p| !p.is_empty()).then_some(list)
+}
+
+/// The names of the materials of the model file at `rel` (glTF materials,
+/// or an OBJ's MTL materials); None if it can't be read.
+pub fn material_names(base: &Path, rel: &str) -> Option<Vec<String>> {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".obj") {
+        let m = rail_assets::obj::load_model(&base.join(rel).to_string_lossy()).ok()?;
+        return Some(m.materials.into_iter().map(|m| m.name).collect());
+    }
+    Some(read_model(base, rel)?.materials.into_iter().map(|m| m.name).collect())
+}
+
+/// `existing_materials` for any model file (glTF or OBJ).
+pub fn existing_materials_any(base: &Path, rel: &str) -> Option<Vec<String>> {
+    let names = material_names(base, rel)?;
+    existing_of(base, material_paths_named(rel, &names))
 }
 
 fn load(base: &Path, rel: &str) -> Result<(Vec<u8>, std::path::PathBuf), String> {
@@ -111,6 +141,9 @@ pub fn import_with(base: &Path, rel: &str, decode: Decoder, overwrite: bool) -> 
     let lower = rel.to_ascii_lowercase();
     let folder = import_folder(&rel);
     let mut out = ModelImport { folder: folder.clone(), ..Default::default() };
+    if lower.ends_with(".obj") {
+        return import_obj(base, &rel, decode, overwrite, out);
+    }
     if !(lower.ends_with(".glb") || lower.ends_with(".gltf")) {
         return Ok(out);
     }
@@ -122,7 +155,7 @@ pub fn import_with(base: &Path, rel: &str, decode: Decoder, overwrite: bool) -> 
     std::fs::create_dir_all(base.join(&folder)).map_err(|e| format!("{folder}: {e}"))?;
 
     // Images used by a material: one PNG each.
-    let used: Vec<usize> = model.materials.iter().flat_map(|m| [m.base_texture, m.normal_texture]).flatten().collect();
+    let used: Vec<usize> = model.materials.iter().flat_map(|m| [m.base_texture, m.normal_texture, m.metal_rough_texture, m.occlusion_texture, m.emissive_texture]).flatten().collect();
     let mut image_paths: Vec<Option<String>> = Vec::new();
     if !used.is_empty() {
         let images = rail_assets::gltf::read_images(&data, &mut external(&dir)).map_err(|e| format!("{rel}: {e}"))?;
@@ -167,17 +200,93 @@ pub fn import_with(base: &Path, rel: &str, decode: Decoder, overwrite: bool) -> 
             AlphaMode::Blend => m.base_color[3].clamp(0.0, 1.0),
             _ => 1.0,
         };
+        // An emission texture with no emission factor glows at its own color.
+        let emission = if m.emissive_texture.is_some() && m.emissive == Vec3::ZERO { Vec3::ONE } else { m.emissive };
         let mat = Material {
             albedo: Vec3::ONE,
-            emission: m.emissive,
+            emission,
             opacity,
             roughness: m.roughness.clamp(0.0, 1.0),
             metallic: m.metallic.clamp(0.0, 1.0),
             uv_scale: Vec2::new(1.0, 1.0),
+            normal_scale: m.normal_scale.clamp(0.0, 4.0),
+            occlusion_strength: m.occlusion_strength.clamp(0.0, 1.0),
+            // glTF's doubleSided, and cut-out leaves (alpha MASK) are seen
+            // from both sides.
+            double_sided: m.double_sided || matches!(m.alpha, AlphaMode::Mask(_)),
             ..Material::default()
         };
-        let text = rail_scene::material_to_ron(&mat, &tex(m.base_texture), &tex(m.normal_texture));
+        let textures = MaterialTextures { albedo: tex(m.base_texture), normal: tex(m.normal_texture), metal_rough: tex(m.metal_rough_texture), occlusion: tex(m.occlusion_texture), emission: tex(m.emissive_texture) };
+        let text = rail_scene::material_to_ron(&mat, &textures);
         std::fs::write(base.join(&path), text).map_err(|e| format!("{path}: {e}"))?;
+        out.written.push(path.clone());
+        out.materials.push(path);
+    }
+    Ok(out)
+}
+
+/// `import_with` for an OBJ file: its MTL materials. Texture files that are
+/// PNG files inside the project are used where they are; others are
+/// decoded and written as PNG into the import folder.
+fn import_obj(base: &Path, rel: &str, decode: Decoder, overwrite: bool, mut out: ModelImport) -> Result<ModelImport, String> {
+    let model = rail_assets::obj::load_model(&base.join(rel).to_string_lossy()).map_err(|e| format!("{rel}: {e}"))?;
+    if model.materials.is_empty() {
+        return Ok(out);
+    }
+    let folder = out.folder.clone();
+    std::fs::create_dir_all(base.join(&folder)).map_err(|e| format!("{folder}: {e}"))?;
+    let dir = rel.rsplit_once('/').map_or("", |d| d.0);
+    let names: Vec<String> = model.materials.iter().map(|m| m.name.clone()).collect();
+    let mut tex = |file: &str, out: &mut ModelImport| -> String {
+        if file.is_empty() {
+            return String::new();
+        }
+        let file = file.trim_start_matches("./");
+        let project_rel = if dir.is_empty() { file.to_string() } else { format!("{dir}/{file}") };
+        if project_rel.split('/').any(|p| p == "..") {
+            out.warnings.push(format!("{file}: outside the project folder; its material has no texture"));
+            return String::new();
+        }
+        let path = base.join(&project_rel);
+        let Ok(bytes) = std::fs::read(&path) else {
+            out.warnings.push(format!("{project_rel}: texture not found"));
+            return String::new();
+        };
+        if bytes.starts_with(b"\x89PNG") {
+            return project_rel;
+        }
+        let stem = file_name(file.rsplit('/').next().unwrap_or(file).rsplit_once('.').map_or(file, |s| s.0), "texture");
+        let png = format!("{folder}/{stem}.png");
+        if base.join(&png).is_file() && !overwrite {
+            return png;
+        }
+        match decode(&bytes).filter(|(px, w, h)| *w > 0 && *h > 0 && px.len() == w * h) {
+            Some((px, w, h)) => match rail_assets::png::write(&base.join(&png).to_string_lossy(), &px, w, h) {
+                Ok(()) => {
+                    out.written.push(png.clone());
+                    png
+                }
+                Err(e) => {
+                    out.warnings.push(format!("{png}: {e}"));
+                    String::new()
+                }
+            },
+            None => {
+                out.warnings.push(format!("{project_rel}: could not be read; its material has no texture"));
+                String::new()
+            }
+        }
+    };
+    for (m, path) in model.materials.iter().zip(material_paths_named(rel, &names)) {
+        if base.join(&path).is_file() && !overwrite {
+            out.materials.push(path);
+            continue;
+        }
+        let textures = MaterialTextures { albedo: tex(&m.diffuse_map, &mut out), normal: tex(&m.normal_map, &mut out), emission: tex(&m.emission_map, &mut out), ..Default::default() };
+        let emission = if !textures.emission.is_empty() && m.emission == Vec3::ZERO { Vec3::ONE } else { m.emission };
+        // The color is in the vertex colors (Kd), as with glTF.
+        let mat = Material { albedo: Vec3::ONE, emission, opacity: m.opacity, roughness: m.roughness, metallic: m.metallic, ..Material::default() };
+        std::fs::write(base.join(&path), rail_scene::material_to_ron(&mat, &textures)).map_err(|e| format!("{path}: {e}"))?;
         out.written.push(path.clone());
         out.materials.push(path);
     }
@@ -232,12 +341,12 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("models/hero/skin.png")).unwrap(), std::fs::read(dir.join("models/skin.png")).unwrap());
         assert_eq!(rail_assets::png::load(&dir.join("models/hero/image_1.png").to_string_lossy()).unwrap().w, 2);
         // Material values: white albedo (the color is in the vertices), textures, glow, opacity.
-        let (skin, albedo_tex, normal_tex) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hero/Skin.rmat")).unwrap()).unwrap();
-        assert_eq!((skin.albedo, albedo_tex.as_str(), normal_tex.as_str()), (Vec3::ONE, "models/hero/skin.png", "models/hero/image_1.png"));
+        let (skin, t) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hero/Skin.rmat")).unwrap()).unwrap();
+        assert_eq!((skin.albedo, t.albedo.as_str(), t.normal.as_str()), (Vec3::ONE, "models/hero/skin.png", "models/hero/image_1.png"));
         assert_eq!((skin.metallic, skin.roughness, skin.emission, skin.opacity), (0.0, 0.6, Vec3::new(0.2, 0.1, 0.0), 1.0));
-        let (glass, glass_tex, _) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hero/Glass_Pane.rmat")).unwrap()).unwrap();
+        let (glass, glass_t) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hero/Glass_Pane.rmat")).unwrap()).unwrap();
         assert!((glass.opacity - 0.4).abs() < 1e-6);
-        assert_eq!(glass_tex, "", "unreadable texture: none");
+        assert_eq!(glass_t.albedo, "", "unreadable texture: none");
 
         // The resource list names what exists.
         let model = read_model(&dir, "models/hero.gltf").unwrap();
@@ -268,8 +377,22 @@ mod tests {
         let cube = scene.add_node(root, crate::NewNode::MeshInstance3D(crate::Primitive::Box)).unwrap();
         assert!(scene.surface_materials(cube).is_empty());
 
-        // Not a glTF, or no materials: nothing to do.
+        // An OBJ without materials: nothing to do.
+        std::fs::write(dir.join("models/rock.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         assert!(import(&dir, "models/rock.obj", &mut |_| None).unwrap().materials.is_empty());
+        // An OBJ with an MTL: a material per MTL material, PNG maps used in place.
+        std::fs::write(dir.join("models/hut.mtl"), "newmtl Wood\nKd 0.6 0.4 0.2\nNs 10\nmap_Kd skin.png\nbump -bm 1 skin normal.jpg\nnewmtl Lamp\nKe 1 1 0.5\n").unwrap();
+        std::fs::write(dir.join("models/hut.obj"), "mtllib hut.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl Wood\nf 1/1 2/2 3/3\nusemtl Lamp\nf 1 3 2\n").unwrap();
+        let r = import(&dir, "models/hut.obj", &mut |b: &[u8]| (b == [0xFF, 0xD8, 1, 2, 3]).then(|| (vec![0xff80_80ff; 4], 2, 2))).unwrap();
+        assert_eq!(r.materials, ["models/hut/Wood.rmat", "models/hut/Lamp.rmat"]);
+        let (wood, t) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hut/Wood.rmat")).unwrap()).unwrap();
+        assert_eq!((t.albedo.as_str(), t.normal.as_str()), ("models/skin.png", "models/hut/skin_normal.png"));
+        assert!(wood.roughness < 0.5 && wood.roughness > 0.3, "{}", wood.roughness);
+        let (lamp, _) = rail_scene::parse_material(&std::fs::read_to_string(dir.join("models/hut/Lamp.rmat")).unwrap()).unwrap();
+        assert_eq!(lamp.emission, Vec3::new(1.0, 1.0, 0.5));
+        let hut = scene.add_model(root, "models/hut.obj", Vec3::ZERO).unwrap();
+        assert_eq!(scene.surface_materials(hut), ["models/hut/Wood.rmat", "models/hut/Lamp.rmat"]);
+        assert!(scene.to_ron().contains(r#"Obj("models/hut.obj", ["models/hut/Wood.rmat", "models/hut/Lamp.rmat"])"#), "{}", scene.to_ron());
         assert_eq!(import_folder("a\\b\\Robot.GLB"), "a/b/Robot");
         assert_eq!(unique(vec!["A".into(), "a".into(), "A".into()]), ["A", "a_2", "A_3"]);
         assert_eq!(file_name(" Glass Pane!", "x"), "Glass_Pane");

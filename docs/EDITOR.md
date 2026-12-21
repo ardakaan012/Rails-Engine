@@ -69,6 +69,10 @@ without the editor.
     program executable).
 - **Game name and icon**: the window title (the project's name) and a PNG
   in the project for the window / taskbar icon (`icon` in project.rail).
+  Windows games also carry it in the .exe file itself (16–256 px), so
+  File Explorer, shortcuts and the desktop show it; other resources of
+  the runner are kept. If the PNG cannot be read the export still runs
+  and says so.
 - **Runner**: the engine's game program the export starts from. Empty = a
   release build next to the editor (`cargo build --release -p rail-run`),
   else the debug build the editor uses for Play (slower, with a console
@@ -181,6 +185,12 @@ Ctrl+H replace, Ctrl+G go to line, Ctrl+Space suggestions (they also appear
 while typing), the error underlined as you type, and help when hovering
 engine names. The language is described in docs/RAIL_SCRIPT_V2.md.
 
+Several carets: **Alt+Click** adds one where you click (the cursor's old
+place keeps one), **Ctrl+Alt+↓ / ↑** adds one on the next / previous line.
+Typing, Backspace, Delete, Enter, Tab, paste and the arrow, Home and End
+keys then act at every caret. A plain click or **Esc** goes back to one.
+(Selections and Ctrl+Z work on the main cursor only.)
+
 ## Tools
 
 | Shortcut | Tool |
@@ -203,26 +213,25 @@ The editor saves a copy of an unsaved scene every minute
 (`.rail_autosave/`) and offers to restore it after a crash. Files dragged
 from your file manager onto the editor are copied into the project.
 Project Settings has an Input Map (actions and keys) that the game uses.
+Every letter A–Z, the digits 0–9, F1–F5 and F12, the arrows, Space, Shift,
+Ctrl, Alt, Tab, Esc, Enter, Backspace, Delete, Home, End, both mouse buttons
+and the gamepad's buttons can be bound.
 
 ## Known limits
 
-- Lighting: the first visible DirectionalLight3D lights both the editor
-  viewport and the game (without one, a default light is used).
-- Physics (3D) runs when you press Play: RigidBody3D falls with gravity
-  (Mass, Gravity Scale, Friction, Bounce) and lands on StaticBody3D, at a
-  fixed 60 steps per second. On the current solver every shape collides as
-  a box (spheres and capsules by their bounding box, Mesh by each mesh's
-  bounds), and rigid bodies ignore collision layers. KinematicBody (3D and
-  2D) moves from scripts with move_and_collide / move_and_slide and is
-  stopped by bodies on its mask; areas send body_entered / body_exited.
-  2D bodies use the 2D solver (pixels, gravity 980 px/s², layers and
-  masks; rectangles do not rotate, capsules collide as rectangles).
-  Kinematic bodies push rigid bodies. Joints keep distances between body
-  centers; bodies do not turn from joints yet (a pin works like a rod).
-- Play in the Game tab: no mouse capture (first-person mouse look works
-  best in a window), and the game shares the CPU with the editor.
-- Not built yet: dockable/floating panels, 4-view layout,
-  glTF/OBJ/WAV import settings, multi-cursor editing.
-- Export: the .exe file itself shows the default program icon in Explorer
-  (the game's icon is used for its window and taskbar button). A game for
-  the other system needs a runner built for it (see Export).
+- Lighting: the first visible DirectionalLight3D is the sun (without one, a
+  default light is used); up to 16 OmniLight3D / SpotLight3D light the
+  frame too (with **Shadow** on, they cast shadows on the GPU, and in the
+  software renderer when Project Settings > Light shadows is on). A LightmapGI bakes the light of meshes that
+  stay still (with shadows of every light and bounced light). See
+  [LIGHTING.md](LIGHTING.md).
+- Physics runs when you press Play (fixed 60 steps per second). 3D rigid
+  bodies collide with their real shapes (boxes turn, spheres roll,
+  capsules lie down, static Mesh shapes use their triangles) and respect
+  layers and masks; joints: pin, distance, hinge, slider. 2D bodies use the
+  2D solver (rectangles do not rotate). See [PHYSICS.md](PHYSICS.md).
+- Play in the Game tab shares the CPU with the editor; Display.* calls
+  (fullscreen, window size) only work in a game window.
+- Not built yet: dockable/floating panels, 4-view layout.
+- Export: a game for the other system needs a runner built for it (see
+  Export). Explorer may show an old icon until its icon cache refreshes.

@@ -64,12 +64,17 @@ impl RenderBackend for SoftBackend {
             visibility: f.visibility,
             dither: f.dither,
             sky: f.sky.map(|s| crate::sky::SkyDraw::new(s.kind, s.energy, &f.view, &f.proj, f.light.dir, s.sun_color, s.sun_degrees)),
-            tone: f.look.filmic.then(|| crate::pipeline::ToneCurve::filmic(f.look.exposure)),
+            tone: crate::pipeline::ToneCurve::for_look(&f.look),
+            height_fog: f.look.fog,
+            wind: f.look.wind,
+            time: f.time,
+            eye: rail_math::Vec3::ZERO,
         };
         self.r.sky_ambient = crate::pipeline::sky_ambient_for(f.sky.as_ref(), &f.look);
         self.r.light_dir = f.light.dir;
         self.r.light_color = f.light.color;
         self.r.ambient = f.light.ambient;
+        self.r.local_lights = f.local_lights;
         self.r.shadow = f.shadow;
         self.r.begin_frame(&f.view, &f.proj, params);
         replay(&mut self.r, meshes, list);

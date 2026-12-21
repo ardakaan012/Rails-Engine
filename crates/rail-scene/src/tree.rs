@@ -204,6 +204,13 @@ impl Body {
 pub enum JointType {
     Pin,
     Distance,
+    /// HingeJoint3D: turns only around the joint node's Z axis (a door);
+    /// `min..max` limit the angle in degrees (both 0: no limit).
+    Hinge,
+    /// SliderJoint3D: B slides along the joint node's X axis without
+    /// turning (a drawer, a lift); `min..max` limit how far, in meters
+    /// (both 0: no limit).
+    Slider,
 }
 
 /// A collision shape. In 2D, `Box` is a rectangle (x, y), `Sphere` a circle.
@@ -300,6 +307,20 @@ pub enum Widget {
     /// Insets its children by (left, top, right, bottom).
     Margin { margin: [f32; 4] },
     Center,
+    /// A one-line text field; its text is the node's text. `secret` shows
+    /// dots (passwords); `max_length` 0 = no limit.
+    LineEdit { color: Vec4, text_color: Vec4, size: f32, radius: f32, max_length: u32, secret: bool, editable: bool },
+    /// HSlider / VSlider: a bar with a knob for `value` in `min..=max`,
+    /// in steps of `step` (0: any value).
+    Slider { value: f32, min: f32, max: f32, step: f32, vertical: bool, fill: Vec4, back: Vec4 },
+    /// A box to tick, with the node's text beside it.
+    CheckBox { checked: bool, color: Vec4, text_color: Vec4, size: f32, disabled: bool },
+    /// Shows its children in one column, clipped to its box; the wheel or
+    /// its bar scrolls them (`scroll`: pixels from the top).
+    ScrollContainer { scroll: f32, bar: Vec4 },
+    /// A button that opens a list: one item per line of the node's text;
+    /// `selected` is the chosen line (-1: none).
+    OptionButton { selected: i32, color: Vec4, text_color: Vec4, size: f32, radius: f32 },
 }
 
 impl Widget {
@@ -318,6 +339,11 @@ impl Widget {
             "GridContainer" => Widget::Grid { columns: 2, separation: Vec2::new(8.0, 8.0) },
             "MarginContainer" => Widget::Margin { margin: [16.0; 4] },
             "CenterContainer" => Widget::Center,
+            "LineEdit" => Widget::LineEdit { color: Vec4::new(0.08, 0.09, 0.11, 0.95), text_color: white, size: 20.0, radius: 4.0, max_length: 0, secret: false, editable: true },
+            "HSlider" | "VSlider" => Widget::Slider { value: 50.0, min: 0.0, max: 100.0, step: 1.0, vertical: type_name == "VSlider", fill: Vec4::new(0.25, 0.45, 0.9, 1.0), back: Vec4::new(0.1, 0.1, 0.12, 0.9) },
+            "CheckBox" => Widget::CheckBox { checked: false, color: Vec4::new(0.25, 0.45, 0.9, 1.0), text_color: white, size: 20.0, disabled: false },
+            "ScrollContainer" => Widget::ScrollContainer { scroll: 0.0, bar: Vec4::new(1.0, 1.0, 1.0, 0.35) },
+            "OptionButton" => Widget::OptionButton { selected: 0, color: Vec4::new(0.2, 0.22, 0.27, 1.0), text_color: white, size: 20.0, radius: 6.0 },
             _ => return None,
         })
     }
@@ -365,7 +391,7 @@ impl Widget {
     }
 
     pub fn is_container(&self) -> bool {
-        matches!(self, Widget::VBox { .. } | Widget::HBox { .. } | Widget::Grid { .. } | Widget::Margin { .. } | Widget::Center)
+        matches!(self, Widget::VBox { .. } | Widget::HBox { .. } | Widget::Grid { .. } | Widget::Margin { .. } | Widget::Center | Widget::ScrollContainer { .. })
     }
 
     /// Godot's name for the control type.
@@ -382,6 +408,12 @@ impl Widget {
             Widget::Grid { .. } => "GridContainer",
             Widget::Margin { .. } => "MarginContainer",
             Widget::Center => "CenterContainer",
+            Widget::LineEdit { .. } => "LineEdit",
+            Widget::Slider { vertical: false, .. } => "HSlider",
+            Widget::Slider { vertical: true, .. } => "VSlider",
+            Widget::CheckBox { .. } => "CheckBox",
+            Widget::ScrollContainer { .. } => "ScrollContainer",
+            Widget::OptionButton { .. } => "OptionButton",
         }
     }
 }
@@ -456,6 +488,10 @@ pub enum NodeKind {
     /// `range > 0`: an omni light; else the sun (DirectionalLight3D), which
     /// can cast `shadow`s.
     Light { color: Vec3, intensity: f32, range: f32, shadow: bool },
+    /// SpotLight3D: a cone of light along the node's -Z axis; `angle` is
+    /// the cone's half angle in degrees; it fades out at `range` meters.
+    /// `shadow`: it casts shadows (GPU renderer; up to 4 spots).
+    SpotLight { color: Vec3, intensity: f32, range: f32, angle: f32, shadow: bool },
     /// The sky (and its brightness `energy`) drawn where nothing else is.
     /// `look`: tone mapping, sky ambient, soft shadows, SSAO, bloom, FXAA.
     WorldEnvironment { sky: Sky, energy: f32, look: rail_render::Look },
@@ -528,6 +564,43 @@ pub enum NodeKind {
     NavAgent { agent: crate::navigation::AgentSettings },
     /// A UI control drawn over the game (screen space, see `UiRect`).
     Control { rect: UiRect, widget: Widget },
+    /// Sprite3D: an image on a card in the 3D world, `pixel_size` meters
+    /// per image pixel; `billboard` turns it to the camera. Lit like a mesh.
+    Sprite3D { texture: u32, pixel_size: f32, color: Vec3, billboard: bool, sheet: SpriteSheet },
+    /// Label3D: the node's text in the 3D world, `font_size` px tall at
+    /// `pixel_size` meters per px, in `color` (not lit); `billboard` turns
+    /// it to the camera.
+    Label3D { font_size: f32, pixel_size: f32, color: Vec3, billboard: bool },
+    /// Counts down `wait_time` seconds and then says timeout() (again and
+    /// again unless `one_shot`); starts by itself when `autostart`.
+    Timer { wait_time: f32, one_shot: bool, autostart: bool },
+    /// Ragdoll3D, under a skinned MeshInstance3D: `start_simulation()`
+    /// puts a capsule on each bone (joined at the joints, `mass` kg in all,
+    /// `thickness` scales the capsules) and physics moves the bones.
+    Ragdoll { mass: f32, thickness: f32 },
+    /// Decal: an image laid flat on the node's ground (its XZ plane, facing
+    /// +Y), `size` meters, for marks on floors and walls: put the node on
+    /// the surface. Lit like the surface; transparent pixels cut out.
+    /// The sheet picks a frame of a sprite sheet and sets the opacity.
+    Decal { texture: u32, size: rail_math::Vec2, color: Vec3, sheet: SpriteSheet },
+    /// MultiMeshInstance3D: draws each MeshInstance child `count` times,
+    /// scattered in a box of half-size `extent` around the node (grass,
+    /// trees, rocks). The same `seed` gives the same places; each copy is
+    /// scaled `scale_min..scale_max` and turned round Y when `random_yaw`.
+    /// The children are the template: not drawn where they stand.
+    /// With `thin_end` > 0, copies thin out from `thin_start` to `thin_end`
+    /// meters from the camera (none past it): grass and bushes cost little
+    /// far away.
+    MultiMesh { count: u32, extent: Vec3, seed: u32, scale_min: f32, scale_max: f32, random_yaw: bool, thin_start: f32, thin_end: f32 },
+    /// Path3D: a smooth line through the points in the node's text (one
+    /// `x y z` per line, node space); `closed` joins the end to the start.
+    Path3D { closed: bool },
+    /// PathFollow3D: a child of a Path3D placed `progress` meters along it
+    /// (wraps when `looping`; turned along the path when `rotate`).
+    PathFollow3D { progress: f32, looping: bool, rotate: bool },
+    /// LightmapGI: bakes the light of the scene's static meshes into
+    /// textures (Bake in its Inspector); the game draws them with it.
+    Lightmap { settings: crate::lightmap::LightmapSettings },
     /// Game data: an index into the game's own tables.
     Custom(u32),
 }

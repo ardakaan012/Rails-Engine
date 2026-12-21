@@ -95,6 +95,9 @@ impl Scene for GameHost {
     fn wants_cursor_grab(&self) -> bool {
         self.runner.mouse_captured
     }
+    fn app_requests(&mut self, out: &mut Vec<rail_app::AppRequest>) {
+        self.runner.app_requests(out);
+    }
     fn update(&mut self, dt: f32, input: &mut ActionState) {
         self.runner.update(dt, input);
     }
@@ -525,6 +528,65 @@ mod tests {
         let n = s.host.runner.scripts.v2_var(root, "n");
         assert!(matches!(n, Some(rail_script::v2::Val::Int(k)) if k >= 2), "{n:?}");
         debug::reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_game_is_debugged_from_another_program_over_the_link() {
+        use rail_script::v2::debug::{self, Step};
+        use rail_script::v2::debug_link::{EditorLink, GameLink};
+        let dir = std::env::temp_dir().join(format!("rail-play-remote-debug-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rscn"), r#"Scene(name: "main", nodes: [(name: "root", kind: Node2D, data: Script(file: "main.rail"))])"#).unwrap();
+        std::fs::write(dir.join("main.rail"), "var n := 0\nfunc update(delta):\n    var a := 1\n    a += 1\n    n += a\n").unwrap();
+        let mut ed = EditorLink::listen(rail_script::v2::debug_link::DEFAULT_PORT + 80).unwrap();
+        ed.set_breakpoints(&[("main.rail".into(), 4)]);
+        let addr = ed.address();
+        // The "game program" runs on its own thread, like rail-run.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let game_dir = dir.clone();
+        let game = std::thread::spawn(move || {
+            debug::reset();
+            let mut link = GameLink::connect(&addr, "Remote").unwrap();
+            let mut s = PlaySession::start(&game_dir.join("main.rscn"), &game_dir, QualityTier::Low, Some(0)).unwrap();
+            let mut out = Vec::new();
+            while stop_rx.try_recv().is_err() {
+                link.pump();
+                s.frame(&RawInput::default(), 1.0 / 60.0, &mut out);
+                link.pump();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let root = s.host.runner.ids[0];
+            match s.host.runner.scripts.v2_var(root, "n") {
+                Some(rail_script::v2::Val::Int(k)) => k,
+                _ => -1,
+            }
+        });
+        let wait = |ed: &mut EditorLink, want: &dyn Fn(&EditorLink) -> bool| {
+            for _ in 0..2000 {
+                ed.poll();
+                if want(ed) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        };
+        assert!(wait(&mut ed, &|e| e.paused.is_some()), "stopped at the breakpoint in the other program");
+        let p = ed.paused.clone().unwrap();
+        assert_eq!((p.file.as_str(), p.line, p.at_breakpoint), ("main.rail", 4, true));
+        assert_eq!(p.locals[1], ("a".to_string(), "1".to_string()));
+        assert_eq!(p.members, vec![("n".to_string(), "0".to_string())]);
+        ed.step(Step::Over);
+        assert!(wait(&mut ed, &|e| e.paused.as_ref().is_some_and(|p| p.line == 5)), "stepped to line 5");
+        assert_eq!(ed.paused.as_ref().unwrap().locals[1], ("a".to_string(), "2".to_string()));
+        ed.set_breakpoints(&[]);
+        ed.step(Step::Continue);
+        assert!(wait(&mut ed, &|e| e.paused.is_none()));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop_tx.send(()).unwrap();
+        let n = game.join().unwrap();
+        assert!(n >= 4, "the game ran on: {n}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
